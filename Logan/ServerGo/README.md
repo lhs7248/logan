@@ -14,6 +14,27 @@ Go三类MySQL并发锁修复、Web上传与有效一小时零错误复验见[锁
 
 默认构建使用 Hertz 官方 `stdjson` 标签，固定使用标准 JSON 编解码，避免本机 Go 1.27 超出 Sonic 当前支持范围后的隐式回退。
 
+## Web 日志正文的 utf8mb4 迁移
+
+Web SDK 解密后的正文可能包含 🌏 等四字节字符。旧表的 `web_detail.content` 使用 utf8mb3 时，上报可成功，但解析后写入详情会失败。部署前先备份数据库，并为已有大表安排 DDL 窗口。迁移只修改正文列，保留 MEDIUMTEXT、非空约束和列注释。已有四字节正文后，回退到 utf8mb3 会有数据丢失风险。
+
+从 Go 项目目录执行以下命令。将 `LOGIN_PATH` 和 `DATABASE_NAME` 替换为目标 MySQL 登录配置名和数据库名。新库先运行前两条创建业务表和 Web 处理表；已经完成这两步的环境直接执行 005。
+
+```sh
+mysql --login-path=LOGIN_PATH DATABASE_NAME < ../scripts/migration/mysql/1_init.up.sql
+mysql --login-path=LOGIN_PATH DATABASE_NAME < migrations/001_web_processing.sql
+mysql --login-path=LOGIN_PATH DATABASE_NAME < migrations/005_web_detail_content_utf8mb4.sql
+mysql --login-path=LOGIN_PATH DATABASE_NAME -e "SHOW FULL COLUMNS FROM web_detail LIKE 'content'"
+```
+
+最后一条应显示类型 `mediumtext`、排序规则 `utf8mb4_general_ci` 和 `Null: NO`。
+
+2026-12-02 本地验证使用独立 MySQL 8 测试库。从旧版建表脚本开始，实测 005 执行前后正文列字符集由 utf8mb3 变为 utf8mb4。Chrome 使用仓库 Web SDK 的 `logWithEncryption` 和 `report` 发送一条类型 7 日志，实际上报信封为 v1，SDK 返回 `Report succ`。按设备 `sdk-f6e89747ba1c` 查询得到任务 1，第一次请求详情索引即返回日志 1，第一次请求单条详情即得到以下完整正文，与发送前逐字相同。全程只上报一次，未轮询或重试查询。
+
+```text
+真实 SDK 加密回查 🌏 + 100% / sdk-f6e89747ba1c
+```
+
 ## 持久化排查工作台
 
 本地 Go/Web 工作台的固定启动、私有配置及重启保留见 [操作说明](script/workbench-local-README.md)；真实 Android → Go → Web 的验收及边界见 [真机记录](../../docs/product/2026-10-21-logan-workbench/physical-android-acceptance-2026-10-23.md)。
