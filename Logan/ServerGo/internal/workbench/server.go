@@ -174,7 +174,7 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.servePushEvent(w, r, trace)
 		return
 	}
-	if r.URL.Path == SDKNativePath {
+	if r.URL.Path == SDKNativePath || r.URL.Path == SDKWebPath {
 		s.serveSDK(w, r, trace)
 		return
 	}
@@ -397,19 +397,24 @@ func (q *request) notify(target, kind, message string) {
 	q.s.state.add("notifications", q.project, Record{"targetId": target, "kind": kind, "message": message, "read": false, "revision": 1})
 }
 func (q *request) capabilities() Record {
+	webUpload := false
 	platforms := []string{}
 	for _, client := range q.s.cfg.SDKClients {
 		if client.ProjectID != q.project {
 			continue
 		}
 		for _, platform := range client.Platforms {
+			if platform == "web" {
+				webUpload = true
+				continue
+			}
 			if !contains(platforms, platform) {
 				platforms = append(platforms, platform)
 			}
 		}
 	}
 	sort.Strings(platforms)
-	return Record{"sdkReceiver": Record{"configured": len(platforms) > 0 && q.s.cfg.Protocols.NativeReady(), "path": SDKNativePath, "maxBytes": q.s.cfg.MaxSDKBytes, "platforms": platforms}, "storage": "durable", "uploads": true, "parsing": true, "protocols": Record{"native": Record{"configured": q.s.cfg.Protocols.NativeReady()}, "web": Record{"configured": q.s.cfg.Protocols.WebReady(), "encryptedConfigured": q.s.cfg.Protocols.WebEncryptedReady()}}, "source": Record{"configured": q.s.cfg.Source.Ready()}, "model": Record{"configured": q.modelReady(), "reason": "Model endpoint and per-project modelEnabled consent must both be configured"}, "collections": Record{"configured": q.s.cfg.Push.Ready(q.project), "code": "INTERNAL_PUSH_V1", "reason": "Push confirmation does not prove device delivery or log receipt"}, "limits": Record{"fileBytes": q.s.cfg.MaxFileBytes, "batchBytes": q.s.cfg.MaxBatchBytes, "files": 10, "events": q.s.cfg.MaxEvents}, "legacy": Record{"available": q.s.cfg.Legacy != nil && q.s.cfg.Legacy.Ready(q.project), "reason": "Project mapping and read-only legacy adapter are not configured"}}
+	return Record{"webSDKReceiver": Record{"configured": webUpload && q.s.cfg.Protocols.WebEncryptedReady(), "path": SDKWebPath}, "sdkReceiver": Record{"configured": len(platforms) > 0 && q.s.cfg.Protocols.NativeReady(), "path": SDKNativePath, "maxBytes": q.s.cfg.MaxSDKBytes, "platforms": platforms}, "storage": "durable", "uploads": true, "parsing": true, "protocols": Record{"native": Record{"configured": q.s.cfg.Protocols.NativeReady()}, "web": Record{"configured": q.s.cfg.Protocols.WebReady(), "encryptedConfigured": q.s.cfg.Protocols.WebEncryptedReady()}}, "source": Record{"configured": q.s.cfg.Source.Ready()}, "model": Record{"configured": q.modelReady(), "reason": "Model endpoint and per-project modelEnabled consent must both be configured"}, "collections": Record{"configured": q.s.cfg.Push.Ready(q.project), "code": "INTERNAL_PUSH_V1", "reason": "Push confirmation does not prove device delivery or log receipt"}, "limits": Record{"fileBytes": q.s.cfg.MaxFileBytes, "batchBytes": q.s.cfg.MaxBatchBytes, "files": 10, "events": q.s.cfg.MaxEvents}, "legacy": Record{"available": q.s.cfg.Legacy != nil && q.s.cfg.Legacy.Ready(q.project), "reason": "Project mapping and read-only legacy adapter are not configured"}}
 }
 func connectorError(err error) *apiError {
 	if errors.Is(err, connectors.ErrUnconfigured) {

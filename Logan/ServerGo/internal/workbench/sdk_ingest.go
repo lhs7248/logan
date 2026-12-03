@@ -7,11 +7,13 @@ import (
 	"errors"
 	"io"
 	"net/http"
+	"net/url"
 	"regexp"
 	"strings"
 	"time"
 )
 
+const SDKWebPath = Base + "/sdk/web"
 const SDKNativePath = Base + "/sdk/native"
 
 type SDKClient struct {
@@ -43,7 +45,7 @@ func ValidateSDKConfig(cfg Config) error {
 		}
 		seen := map[string]bool{}
 		for _, p := range c.Platforms {
-			if (p != "android" && p != "ios") || seen[p] {
+			if (p != "android" && p != "ios" && p != "web") || seen[p] {
 				return errors.New("invalid SDK client platforms")
 			}
 			seen[p] = true
@@ -73,11 +75,16 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 		reject(fail(405, "METHOD_NOT_ALLOWED", "Use POST"))
 		return
 	}
-	if !s.cfg.Protocols.NativeReady() {
+	web := r.URL.Path == SDKWebPath
+	if !web && !s.cfg.Protocols.NativeReady() {
 		reject(fail(503, "CONNECTOR_UNCONFIGURED", "Native decoder key/IV are not configured"))
 		return
 	}
 	platform := map[string]string{"1": "android", "2": "ios"}[r.Header.Get("platform")]
+	format, suffix := "native", ".logan"
+	if web {
+		platform, format, suffix = "web", "web", ".web.json"
+	}
 	if !contains(client.Platforms, platform) || platform == "" {
 		reject(fail(403, "SDK_SCOPE", "Platform is outside the upload credential scope"))
 		return
@@ -89,14 +96,6 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 		}
 	}
 	device, date := r.Header.Get("deviceId"), r.Header.Get("fileDate")
-	if strings.TrimSpace(device) == "" || len(device) > 512 || len(date) > 32 {
-		reject(fail(422, "SDK_METADATA", "Bounded deviceId and fileDate are required"))
-		return
-	}
-	if _, err := time.Parse("2006-01-02", date); err != nil {
-		reject(fail(422, "SDK_METADATA", "fileDate must use YYYY-MM-DD"))
-		return
-	}
 	uploadID := r.Header.Get("X-Logan-Upload-ID")
 	if uploadID != "" && !sdkUploadID.MatchString(uploadID) {
 		reject(fail(422, "SDK_UPLOAD_ID", "Upload ID must contain 1-128 safe characters"))
@@ -121,6 +120,41 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 	}
 	if len(body) == 0 {
 		reject(fail(422, "EMPTY_FILE", "SDK body is empty"))
+		return
+	}
+	if web {
+		if !s.cfg.Protocols.WebEncryptedReady() {
+			reject(fail(503, "CONNECTOR_UNCONFIGURED", "Web private key is not configured"))
+			return
+		}
+		var report struct{ DeviceID, FileDate, LogArray, AppID, ProjectID string }
+		if json.Unmarshal(body, &report) != nil || report.LogArray == "" {
+			reject(fail(422, "SDK_METADATA", "Web report with logArray required"))
+			return
+		}
+		if (report.ProjectID != "" && report.ProjectID != client.ProjectID) || (report.AppID != "" && report.AppID != client.AppID) {
+			reject(fail(403, "SDK_SCOPE", "Report contradicts upload scope"))
+			return
+		}
+		device, date = report.DeviceID, report.FileDate
+		for item := range strings.SplitSeq(report.LogArray, ",") {
+			decoded, err := url.QueryUnescape(item)
+			var envelope struct {
+				V        int
+				K, IV, L string
+			}
+			if err != nil || json.Unmarshal([]byte(decoded), &envelope) != nil || envelope.V != 1 || envelope.K == "" || envelope.IV == "" || envelope.L == "" {
+				reject(fail(422, "SDK_ENCRYPTION", "Encrypted Web v1 records required"))
+				return
+			}
+		}
+	}
+	if strings.TrimSpace(device) == "" || len(device) > 512 || len(date) > 32 {
+		reject(fail(422, "SDK_METADATA", "Bounded deviceId and fileDate are required"))
+		return
+	}
+	if _, err := time.Parse("2006-01-02", date); err != nil {
+		reject(fail(422, "SDK_METADATA", "fileDate must use YYYY-MM-DD"))
 		return
 	}
 	meta := Record{"projectId": client.ProjectID, "clientId": client.ID, "device": device, "fileDate": date, "platform": platform, "app": client.AppID, "environment": client.Environment, "version": version, "buildVersion": build, "bundleVersion": bundle, "rawHash": digest(body)}
@@ -155,7 +189,7 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 	s.state = clone(before)
 	s.purgeExpired()
 	rollback := func(e *apiError) { s.state = before; reject(e) }
-	// Store raw Native bytes directly: detection must never override declared Native.
+	// Keep the original SDK packet and force its protocol on every parse.
 	stored := 0
 	for _, raw := range s.state.bucket("raw") {
 		stored += num(raw["size"])
@@ -168,10 +202,10 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 	if platform == "ios" {
 		build = bundle
 	}
-	a := s.state.add("assets", client.ProjectID, Record{"name": date + ".logan", "origin": "sdk", "declaredFormat": "native", "identitySource": "sdk_reported", "originalEncrypted": true, "sdkReceiptId": receipt["id"], "sdkClientId": client.ID, "provenance": Record{"receiptId": receipt["id"], "clientId": client.ID, "scopeSource": "configured_credential", "deviceSource": "sdk_reported", "buildSource": "sdk_reported", "platformSource": "sdk_reported"}, "platform": platform, "device": device, "fileDate": date, "app": client.AppID, "environment": client.Environment, "version": version, "build": build, "rawHash": digest(body), "size": len(body), "expiresAt": time.Now().Add(s.cfg.Retention).UTC().Format(time.RFC3339Nano), "revision": 1, "issueId": ""})
+	a := s.state.add("assets", client.ProjectID, Record{"name": date + suffix, "origin": "sdk", "declaredFormat": format, "identitySource": "sdk_reported", "originalEncrypted": true, "sdkReceiptId": receipt["id"], "sdkClientId": client.ID, "provenance": Record{"receiptId": receipt["id"], "clientId": client.ID, "scopeSource": "configured_credential", "deviceSource": "sdk_reported", "buildSource": "sdk_reported", "platformSource": "sdk_reported"}, "platform": platform, "device": device, "fileDate": date, "app": client.AppID, "environment": client.Environment, "version": version, "build": build, "rawHash": digest(body), "size": len(body), "expiresAt": time.Now().Add(s.cfg.Retention).UTC().Format(time.RFC3339Nano), "revision": 1, "issueId": ""})
 	s.state.bucket("raw")[str(a["id"])] = Record{"projectId": client.ProjectID, "content": base64.StdEncoding.EncodeToString(body), "size": len(body)}
 	q := request{s: s, project: client.ProjectID}
-	run, _, e := q.startParse(a, Record{"format": "native", "mode": "strict"})
+	run, _, e := q.startParse(a, Record{"format": format, "mode": "strict"})
 	if e != nil {
 		rollback(e)
 		return

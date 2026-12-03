@@ -72,6 +72,27 @@ WORKBENCH_AUTH_FILE=/srv/logan/private/auth.json WORKBENCH_DATA_DIR=/srv/logan/d
 
 以上操作全程无需刷新。另有 109 项前端测试、工作台 Go 测试及 14 项 HTTP 检查通过。分别重启前端和后端后，仍能通过前端代理读回同一条已保存的问题记录。
 
+## Web SDK 加密上报到工作台
+
+新版工作台通过 `POST /logan-web/api/workbench/v1/sdk/web` 接收 Web SDK 的 JSON 上报包。工作台保存原始加密包并自动创建严格解析批次。SDK 返回 `Report succ` 表示服务端已接收，解密和解析结果可在“解析与历史”中查看。
+
+1. 在 `WORKBENCH_AUTH_FILE` 的 `sdkClients` 数组中新增上传客户端。填写唯一的 `id`、已有的 `projectId`、`appId`、`environment` 和 `platforms: ["web"]`。为 `token` 生成至少 16 个字符的独立随机值，与操作员及其他上传客户端的令牌分开。项目、应用和环境由服务端配置绑定。
+2. 启动工作台 API 前，将 `WORKBENCH_WEB_PRIVATE_KEY_FILE` 指向进程可读的 RSA 私钥文件。在 Web SDK 的 `initConfig` 中配置配对的 `publicKey`。项目能力中的 `webSDKReceiver.configured` 应为 `true`。
+3. 将 SDK 的 `reportUrl` 指向应用的同源上报入口。由可信服务端代理校验上报方身份，覆盖写入 `X-Logan-Upload-Token` 后将原始请求体转发到上述工作台路径。独立前端只转发请求，上传凭据由应用代理提供。可用 `X-Logan-Upload-ID` 标识同一包的重试，省略时按元数据和原始包内容去重。
+4. 调用 `logWithEncryption`，等待保存成功后调用 `report`，传入设备 ID 和日志日期范围。每条记录都需使用 v1 加密格式，包含明文 v0 的批次会返回 HTTP 422。登录对应项目，在“日志阅读”核对设备、文件和正文。
+
+### 2026-12-03 本地验证
+
+Chrome 运行仓库 Web SDK，经本地代理注入上传凭据，再经过独立前端（8094）转发到工作台 API（8095）。测试项目为 `web-test`，设备为 `sdk-e94ebcfbb6c5`。SDK 一次上报 4 条 v1 加密记录并返回 `Report succ`。工作台自动解析 `2026-12-03.web.json`，浏览器首次进入显示全部 4 条，中文、🌏、加号和百分号均完整保留。
+
+| 浏览器操作 | 实际结果 |
+| --- | --- |
+| 搜索 `timeout` | 命中第 2、4 条 |
+| 搜索 `timeout again` 并打开原始事件 | 仅命中第 4 条，正文为 `真实 SDK 加密回查 🌏 + 100% / sdk-e94ebcfbb6c5 timeout again` |
+| 清除筛选 | 恢复全部 4 条 |
+
+Go 回归测试 `TestEncryptedWebSDKUpload` 验证了拒收 v0、重复提交相同加密包只创建一个文件和一个解析批次，以及项目、设备和协议归属。本次使用本地文件存储和测试密钥。样本的级别和模块显示为“未知”，浏览器验证覆盖正文关键词筛选。
+
 ## 持久化排查工作台
 
 本地 Go/Web 工作台的固定启动、私有配置及重启保留见 [操作说明](script/workbench-local-README.md)；真实 Android → Go → Web 的验收及边界见 [真机记录](../../docs/product/2026-10-21-logan-workbench/physical-android-acceptance-2026-10-23.md)。

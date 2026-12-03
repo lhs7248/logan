@@ -2,9 +2,16 @@ package workbench
 
 import (
 	"bytes"
+	"crypto/aes"
+	"crypto/cipher"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/base64"
 	"encoding/json"
 	"logan/servergo/internal/workbench/connectors"
 	"net/http/httptest"
+	"net/url"
 	"testing"
 	"time"
 )
@@ -235,5 +242,57 @@ func TestSDKCapabilityIsProjectScoped(t *testing.T) {
 	platforms := stringsOf(receiver["platforms"])
 	if len(platforms) != 1 || platforms[0] != "android" {
 		t.Fatalf("unconfigured platform advertised: %v", platforms)
+	}
+}
+
+func TestEncryptedWebSDKUpload(t *testing.T) {
+	key, err := rsa.GenerateKey(rand.Reader, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p, err := connectors.NewProtocols(connectors.ProtocolConfig{WebPrivateKey: x509.MarshalPKCS1PrivateKey(key)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	aesKey, iv := []byte("0123456789abcdef"), "fedcba9876543210"
+	plain := []byte(`{"t":2,"c":"encrypted%20observation","d":123}`)
+	block, _ := aes.NewCipher(aesKey)
+	cipher.NewCTR(block, []byte(iv)).XORKeyStream(plain, plain)
+	wrapped, err := rsa.EncryptPKCS1v15(rand.Reader, &key.PublicKey, aesKey)
+	if err != nil {
+		t.Fatal(err)
+	}
+	envelope, _ := json.Marshal(map[string]any{"v": 1, "iv": iv, "k": base64.StdEncoding.EncodeToString(wrapped), "l": base64.StdEncoding.EncodeToString(plain)})
+
+	cfg := sdkTestConfig(t)
+	cfg.Protocols = p
+	cfg.SDKClients[0].Platforms = []string{"web"}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	send := func(item string, want int) {
+		body, _ := json.Marshal(Record{"deviceId": "browser", "fileDate": "2026-12-03", "logArray": url.QueryEscape(item)})
+		r := httptest.NewRequest("POST", SDKWebPath, bytes.NewReader(body))
+		r.Header.Set("X-Logan-Upload-Token", cfg.SDKClients[0].Token)
+		w := httptest.NewRecorder()
+		s.ServeHTTP(w, r)
+		if w.Code != want {
+			t.Fatalf("got %d: %s", w.Code, w.Body.String())
+		}
+	}
+	send(`{"v":0,"l":"YQ=="}`, 422)
+	send(string(envelope), 200)
+	send(string(envelope), 200)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(s.state.bucket("assets")) != 1 || len(s.state.bucket("parseRuns")) != 1 {
+		t.Fatal("expected a single asset and parse run after retry")
+	}
+	for _, a := range s.state.bucket("assets") {
+		if a["device"] != "browser" || a["declaredFormat"] != "web" || a["projectId"] != "p" {
+			t.Fatal("incorrect SDK asset metadata")
+		}
 	}
 }
