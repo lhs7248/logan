@@ -35,6 +35,43 @@ mysql --login-path=LOGIN_PATH DATABASE_NAME -e "SHOW FULL COLUMNS FROM web_detai
 真实 SDK 加密回查 🌏 + 100% / sdk-f6e89747ba1c
 ```
 
+## 工作台前后端独立部署
+
+在 ServerGo 目录分别构建两个可执行文件。前端包含页面资源和同源代理，后端使用 `api_only` 排除页面资源。默认构建仍支持原来的单进程启动。
+
+```sh
+go build -tags stdjson,api_only -o workbench-api ./cmd/workbench
+go build -o workbench-ui ./cmd/workbench-ui
+```
+
+后端使用工作台专用的授权文件和独立数据目录。以下路径按实际部署替换，授权文件权限设为 0600，数据目录仅供一个实例使用。
+
+```sh
+WORKBENCH_AUTH_FILE=/srv/logan/private/auth.json WORKBENCH_DATA_DIR=/srv/logan/data WORKBENCH_PROFILE=manual-v1 WORKBENCH_ADDR=127.0.0.1:8093 ./workbench-api
+```
+
+在另一个终端启动前端。打开 http://127.0.0.1:8092/workbench/ ，使用授权文件中的项目 ID 和令牌登录。
+
+```sh
+./workbench-ui -addr 127.0.0.1:8092 -api http://127.0.0.1:8093
+```
+
+前端只向后端代理 `/logan-web/api/workbench/v1/`，保留请求路径、项目、授权和幂等请求头。后端直接提供 `/healthz` 和 `/readyz`。分机部署时将 `-api` 设为前端服务器可达的工作台 API 源地址（仅协议、主机和端口），内网监听约束见[运维说明](docs/manual-v1-operations.md)。页面更新只需替换前端程序，业务更新只需替换后端程序。
+
+### 本地浏览器验证（2026-12-03）
+
+浏览器从前端 `8092` 登录测试项目 `manual-v1`（Local split），通过同源代理访问 `8093` 上的工作台 API。上传 `browser-1203.jsonl`（425 B）后，页面显示“原文件已保存，等待解析”。在“解析与历史”中新建解析批次，使用严格模式，页面自动显示全部 4 条合成日志。
+
+| 浏览器操作 | 实际结果 |
+| --- | --- |
+| 搜索 `timeout` 并打开详情 | 命中 1 条，原始事件为第 2 行 `ERROR Network split1203 timeout` |
+| 清空关键词，按模块 `Network` 筛选 | 命中 2 条，分别为 `timeout` 和 `success` |
+| 保留模块并选择 `INFO` | 仅显示第 4 行 `split1203 success` |
+| 继续添加关键词 `timeout` | 匹配 0 条 |
+| 点击“清除” | 恢复全部 4 条，顺序为 start、timeout、retry、success |
+
+以上操作全程无需刷新。另有 109 项前端测试、工作台 Go 测试及 14 项 HTTP 检查通过。分别重启前端和后端后，仍能通过前端代理读回同一条已保存的问题记录。
+
 ## 持久化排查工作台
 
 本地 Go/Web 工作台的固定启动、私有配置及重启保留见 [操作说明](script/workbench-local-README.md)；真实 Android → Go → Web 的验收及边界见 [真机记录](../../docs/product/2026-10-21-logan-workbench/physical-android-acceptance-2026-10-23.md)。

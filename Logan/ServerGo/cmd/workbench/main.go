@@ -19,7 +19,6 @@ import (
 	"gorm.io/gorm/logger"
 	"logan/servergo/internal/workbench"
 	"logan/servergo/internal/workbench/connectors"
-	"logan/servergo/internal/workbenchui"
 )
 
 func main() {
@@ -140,7 +139,7 @@ func run() error {
 	mux.HandleFunc("/healthz", s.HealthHTTP)
 	mux.HandleFunc("/readyz", s.HealthHTTP)
 	mux.Handle(workbench.Base+"/", s)
-	mux.Handle("/", workbenchui.Handler())
+	registerUI(mux)
 	httpServer := &http.Server{Addr: addr, Handler: mux, ReadHeaderTimeout: 5 * time.Second, ReadTimeout: 45 * time.Second, WriteTimeout: 45 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 64 << 10}
 	stopped := make(chan os.Signal, 1)
 	signal.Notify(stopped, syscall.SIGINT, syscall.SIGTERM)
