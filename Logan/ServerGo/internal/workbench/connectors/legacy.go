@@ -271,3 +271,35 @@ func (l *Legacy) Detail(ctx context.Context, projectID, kind string, taskID, det
 	}
 	return LegacyDetail{Ref: LegacyRef{Kind: kind, TaskID: strconv.FormatInt(taskID, 10), DetailID: id, SourceRevision: digest(raw)}, Content: *detail.Content, LogType: detail.LogType, LogTime: detail.LogTime}, nil
 }
+
+// WebIndexes reads canonical log indexes without importing raw packets into the workbench.
+func (l *Legacy) WebIndexes(ctx context.Context, projectID string, taskID int64, keyword string) ([]model.WebIndex, error) {
+	if !l.Ready(projectID) {
+		return nil, ErrUnconfigured
+	}
+	for _, mapping := range l.mappings {
+		if mapping.ProjectID != projectID || mapping.Kind != "web" || mapping.TaskID != taskID {
+			continue
+		}
+		if _, err := l.task(ctx, mapping); err != nil {
+			return nil, err
+		}
+		raw, err := l.fetch(ctx, "/logan/web/detailIndex.json", url.Values{
+			"tasks": {strconv.FormatInt(taskID, 10)}, "keyword": {keyword},
+			"beginTime": {"00:00"}, "endTime": {"23:59"},
+		})
+		if err != nil {
+			return nil, err
+		}
+		var pages [][]model.WebIndex
+		if json.Unmarshal(raw, &pages) != nil {
+			return nil, ErrInvalidResponse
+		}
+		out := []model.WebIndex{}
+		for _, page := range pages {
+			out = append(out, page...)
+		}
+		return out, nil
+	}
+	return nil, ErrInvalidRequest
+}

@@ -28,6 +28,11 @@ func TestLegacyScopedReadPreservesDistinctReferences(t *testing.T) {
 			data = map[string]any{"taskId": 123, "appId": "mobile", "platform": 1, "deviceId": "device-a", "appVersion": "1.0", "buildVersion": "10"}
 		case "/logan/web/taskDetail.json":
 			data = map[string]any{"taskId": 123, "deviceId": "device-a", "webSource": "https://app.example.invalid"}
+		case "/logan/web/detailIndex.json":
+			if r.URL.Query().Get("tasks") != "123" || r.URL.Query().Get("keyword") != "observed" {
+				t.Error("canonical index query did not preserve scope")
+			}
+			data = [][]map[string]any{{{"detailId": 456, "logType": 1, "logTime": 123}}}
 		case "/logan/task/456/detail.json", "/logan/web/logDetail.json":
 			data = map[string]any{"id": 456, "taskId": 123, "content": "observed", "logTime": 123}
 		default:
@@ -51,7 +56,17 @@ func TestLegacyScopedReadPreservesDistinctReferences(t *testing.T) {
 			t.Fatalf("detail %+v %v", detail, err)
 		}
 	}
+	indexes, err := l.WebIndexes(context.Background(), "p", 123, "observed")
+	if err != nil || len(indexes) != 1 || indexes[0].ID != 456 {
+		t.Fatalf("indexes %+v %v", indexes, err)
+	}
 	before := calls.Load()
+	if _, err := l.WebIndexes(context.Background(), "other", 123, "observed"); !errors.Is(err, ErrUnconfigured) {
+		t.Fatal(err)
+	}
+	if _, err := l.WebIndexes(context.Background(), "p", 999, "observed"); !errors.Is(err, ErrInvalidRequest) {
+		t.Fatal(err)
+	}
 	if _, err := l.List(context.Background(), "other"); !errors.Is(err, ErrUnconfigured) {
 		t.Fatal(err)
 	}

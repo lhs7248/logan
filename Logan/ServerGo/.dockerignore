@@ -1,4 +1,6 @@
 .git
+.data
+**/.data
 .env
 .env.*
 **/.env

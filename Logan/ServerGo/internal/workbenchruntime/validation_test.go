@@ -1,4 +1,4 @@
-package main
+package workbenchruntime
 
 import (
 	"logan/servergo/internal/workbench"

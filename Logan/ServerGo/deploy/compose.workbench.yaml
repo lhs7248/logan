@@ -1,0 +1,24 @@
+# Overlay for isolated unified service evaluation. Use with compose.go.yaml.
+services:
+  logan-go:
+    # Only Nginx publishes a host port.
+    ports: !reset []
+    environment:
+      WORKBENCH_AUTH_FILE: /run/logan-secrets/workbench-auth.json
+      WORKBENCH_DATA_DIR: /var/lib/workbench
+    volumes:
+      - type: bind
+        source: ${LOGAN_WORKBENCH_DATA_DIR:?Set absolute private workbench data directory}
+        target: /var/lib/workbench
+        bind:
+          create_host_path: false
+  nginx:
+    image: ${LOGAN_WORKBENCH_UI_IMAGE:-logan-workbench-nginx:candidate}
+    build:
+      context: ..
+      dockerfile: deploy/gateway/Dockerfile
+    depends_on:
+      - logan-go
+    networks: [logan-go-ops]
+    ports:
+      - "${LOGAN_GATEWAY_BIND_ADDRESS:-127.0.0.1}:${LOGAN_GATEWAY_PORT:-8092}:80"

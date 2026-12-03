@@ -21,6 +21,10 @@ import (
 	"logan/servergo/internal/storage"
 	"logan/servergo/internal/tempfiles"
 	"logan/servergo/internal/weblog"
+	"logan/servergo/internal/workbench"
+	"logan/servergo/internal/workbenchruntime"
+	"net/http"
+	"os"
 	"os/signal"
 	"sync/atomic"
 	"syscall"
@@ -28,6 +32,7 @@ import (
 )
 
 type application struct {
+	workbench       *workbench.Server
 	jobSnapshot     func(context.Context) ([]repository.JobCounts, error)
 	connections     *connections
 	draining        *atomic.Bool
@@ -177,6 +182,27 @@ func newApplication(ctx context.Context, c config.Config) (*application, error) 
 	conns := &connections{}
 	draining := &atomic.Bool{}
 	h := newServerRuntime(c, handlers, webHandler, conns, draining, metrics, queryHandler)
+	var investigation *workbench.Server
+	if os.Getenv("WORKBENCH_AUTH_FILE") != "" {
+		investigation, err = workbenchruntime.Open(c.Address)
+		if err != nil {
+			if webService != nil {
+				webService.Close()
+			}
+			if nativeQueries != nil {
+				nativeQueries.Close()
+			}
+			if ossStore != nil {
+				ossStore.Close()
+			}
+			return nil, fmt.Errorf("workbench initialization failed: %w", err)
+		}
+		h.Any(workbench.Base+"/*path", adaptor.HertzHandler(investigation))
+		h.GET("/workbench-healthz", adaptor.HertzHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			r.URL.Path = "/readyz"
+			investigation.HealthHTTP(w, r)
+		})))
+	}
 	var snapshot func(context.Context) ([]repository.JobCounts, error)
 	if metrics != nil && (c.Web.Enabled || c.NativeQuery.Enabled) {
 		snapshot = func(ctx context.Context) ([]repository.JobCounts, error) {
@@ -184,7 +210,7 @@ func newApplication(ctx context.Context, c config.Config) (*application, error) 
 		}
 	}
 	success = true
-	return &application{jobSnapshot: snapshot, server: h, pool: pool, oss: ossStore, web: webService, nativeQueries: nativeQueries, connections: conns, draining: draining, metrics: metrics, session: session, maintenance: runner, exitWait: c.ExitWait, tempBase: tempBase, maintenanceRepo: cleanupRepo, scope: maintenance.Scope(c.OSS), orphanAge: c.Maintenance.OrphanAge, batch: c.Maintenance.Batch}, nil
+	return &application{workbench: investigation, jobSnapshot: snapshot, server: h, pool: pool, oss: ossStore, web: webService, nativeQueries: nativeQueries, connections: conns, draining: draining, metrics: metrics, session: session, maintenance: runner, exitWait: c.ExitWait, tempBase: tempBase, maintenanceRepo: cleanupRepo, scope: maintenance.Scope(c.OSS), orphanAge: c.Maintenance.OrphanAge, batch: c.Maintenance.Batch}, nil
 }
 func serverOptions(c config.Config) []hconfig.Option {
 	bodyThreshold := c.MaxRequestBody
@@ -321,6 +347,9 @@ shutdown:
 	a.connections.closeAll()
 	cancelWorkers()
 	a.connections.wait()
+	if a.workbench != nil {
+		_ = a.workbench.Close()
+	}
 	if a.nativeQueries != nil {
 		a.nativeQueries.Close()
 	}

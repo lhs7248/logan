@@ -1,5 +1,49 @@
 # Go 独立部署候选
 
+## 统一工作台部署（Nginx + Go）
+
+统一部署使用两个应用容器。Nginx 镜像直接包含 `internal/workbenchui/static/` 中的静态页面，浏览器通过同源 HTTP API 访问统一 Go 后端。独立的 `cmd/workbench-ui` 仍用于本地开发。
+
+| 请求 | Nginx 处理 |
+| --- | --- |
+| `/workbench/` | 返回静态资源，包括 JavaScript 模块 |
+| `/logan-web/api/workbench/v1/` | 代理工作台 API |
+| `/logan/` | 代理原有 SDK API，并补全 `/logan-web` 前缀 |
+| `/logan-web/logan/` | 代理已有完整路径的 SDK 请求 |
+
+使用下文的私密环境文件及密钥目录。统一模式另需在密钥目录中放置 `workbench-auth.json`（仅运行用户可读），并提前执行 `sql/workbench/001_state.sql`（首次创建工作台 MySQL 表）。准备一个运行用户 UID/GID 10001 拥有的私有持久化目录。
+
+在 `go.env` 中设置 `WORKBENCH_MYSQL_DSN` 和唯一的 `WORKBENCH_NAMESPACE`，保持 `WORKBENCH_PROFILE` 为空以启用现有 MySQL 模式。需要查询已授权的统一日志任务时，配置 `WORKBENCH_LEGACY_CONFIG_FILE=/run/logan-secrets/legacy.json`。该文件的 BaseURL 为 `http://127.0.0.1:8080/logan-web`，Mappings 使用实际项目和任务归属。若需人工导入 Web 加密包，另设 `WORKBENCH_WEB_PRIVATE_KEY_FILE=/run/logan-secrets/web-rsa.pem`。
+
+从 ServerGo 目录执行（示例为本地或内网候选环境）：
+
+```sh
+export LOGAN_GO_ENV_FILE=/absolute/private/path/go.env
+export LOGAN_GO_SECRET_DIR=/absolute/private/path/keys
+export LOGAN_WORKBENCH_DATA_DIR=/absolute/private/path/workbench-data
+export LOGAN_GATEWAY_PORT=8092
+docker compose -f deploy/compose.go.yaml -f deploy/compose.workbench.yaml config --quiet
+docker compose -f deploy/compose.go.yaml -f deploy/compose.workbench.yaml up -d --build
+```
+
+访问 http://127.0.0.1:8092/workbench/ 。只有 Nginx 映射到宿主机，Go 使用 Docker 内部网络。独立更新前端时，重新构建并启动 `nginx` 服务；独立更新后端时，对 `logan-go` 执行同样操作。Nginx 通过 Docker DNS 更新后端地址。目标内网入口需接入 HTTPS、访问控制和网络限制，尤其是兼容 SDK 查询接口的访问范围。统一部署不改变原日志服务的 `/readyz` 发布门槛。
+
+分别更新服务：
+
+```sh
+docker compose -f deploy/compose.go.yaml -f deploy/compose.workbench.yaml up -d --build --no-deps nginx
+docker compose -f deploy/compose.go.yaml -f deploy/compose.workbench.yaml up -d --build --no-deps logan-go
+```
+
+2026-12-03 本地容器联调（独立 MySQL 8 测试库，Nginx 1.28.3）通过：
+
+- 实际构建 Nginx、Go 镜像并启动两个应用容器。仅 Nginx 在宿主机映射 `127.0.0.1:18084`，Go 无宿主端口。Nginx 配置检查通过，`.mjs` 返回 JavaScript MIME 类型。
+- Chrome 真实 Web SDK 经 `/logan/web/upload.json` 上报 v1 加密日志，SDK 返回 Report succ。两种 SDK 路径均可访问。工作台在同源入口登录后，查询已授权任务、筛选及查看正文成功，包含中文与 🌏，无需复制为工作台资产。
+- 浏览器导入 4 条 JSONL 日志，解析后全部显示，Network + INFO 组合条件命中 1 条。
+- 停止 Go 容器时静态页面仍返回 200；独立重建 Go 容器后，未重建 Nginx 即可恢复查询此前的 SDK 日志与人工导入资产。
+
+上述容器验证使用 Web 日志和本地 MySQL，Native OSS 链路此前已在统一 Go 进程加本地对象存储模拟服务中验证。实际阿里云 OSS、内网 HTTPS 和生产发布尚未验收。
+
 镜像和容器的可重复隔离验收见[容器验收说明](../docs/container-validation.md)，每轮实测范围见[进度记录](../docs/progress.md)。
 
 此配置仅新增独立的 `logan-go-candidate` Compose 项目，构建上下文明确指向 ServerGo；不替换现有 Java、nginx、Compose、API 或数据库，不创建数据库、不运行迁移。当前交付不执行生产启动或流量切换。Docker 健康仅证明 `/livez` 返回成功；`/readyz` 必须继续返回 503，不能把健康标记当作生产放量依据。

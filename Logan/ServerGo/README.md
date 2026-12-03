@@ -37,6 +37,20 @@ mysql --login-path=LOGIN_PATH DATABASE_NAME -e "SHOW FULL COLUMNS FROM web_detai
 
 ## 工作台前后端独立部署
 
+### 统一部署入口：Nginx + Go
+
+部署时推荐由 Nginx 直接托管工作台静态资源，并统一转发 SDK 和工作台 API 到一个 Go 后端容器。使用 `deploy/compose.go.yaml` 和 `deploy/compose.workbench.yaml` 组合，详见[统一部署说明](deploy/README.md#统一工作台部署nginx--go)。前端可以单独构建 Nginx 镜像并独立升级。
+
+### 统一 Go 后端（同一进程）
+
+构建 `go build -tags stdjson -o logan-server .`，按日志服务原有配置启用 MySQL 和 Web/Native 模块。设置 `WORKBENCH_AUTH_FILE` 后，同一监听端口同时承载日志 API 和 `/logan-web/api/workbench/v1/`，工作台使用独立的初始化模块和调查数据存储。前端仍独立构建，`workbench-ui -api` 指向统一服务的地址。未设置授权文件时保留原日志服务启动行为。
+
+工作台 MySQL 存储需要先执行 `sql/workbench/001_state.sql` 并配置 `WORKBENCH_MYSQL_DSN`、`WORKBENCH_NAMESPACE`。当前适配器仍使用整体状态存储，且与 `manual-v1` 文件存储模式互斥。工作台就绪检查为 `/workbench-healthz`；原日志服务 `/readyz` 的发布门槛保持不变。
+
+统一入口下，可将 `WORKBENCH_LEGACY_CONFIG_FILE` 的 BaseURL 指向同一服务的回环地址（包含 `/logan-web`），使用有明确项目、任务、设备、来源的 Mappings。Web SDK 原有上传接口保存的日志，登录工作台后从已授权历史任务入口查询和筛选，详情直接来自日志服务；此查询不创建新的工作台日志资产。当前映射仍按任务配置，尚未实现新上报任务的自动项目归属发现，独立工作台 SDK 接口及手动导入接口继续兼容已有使用方式。
+
+2026-12-03 本地隔离 MySQL 实测：在同一个 Go 进程启用 Web 日志服务和工作台，真实 Web SDK 加密上报返回 Report succ；重启后通过前端代理读取授权任务、索引及包含中文和 emoji 的完整正文，关键词命中 1 条，不存在的关键词命中 0 条，工作台资产数量保持为 0。工作台健康检查返回 200。Go 全量测试、109 项前端测试、14 项工作台 HTTP 业务检查和授权范围回归通过。浏览器实际完成登录、授权任务读取、筛选、详情、人工导入和解析。Native 两条合成加密日志通过本地 OSS 模拟服务验证上传、解析、工作台查询和签名下载内容，未验证云端签名鉴权。Nginx 双容器实测见[部署说明](deploy/README.md)。
+
 在 ServerGo 目录分别构建两个可执行文件。前端包含页面资源和同源代理，后端使用 `api_only` 排除页面资源。默认构建仍支持原来的单进程启动。
 
 ```sh

@@ -377,11 +377,18 @@ function issueHistoryCard(history){
 window.addEventListener('beforeunload',event=>{if([...draftAutosavers.values()].some(s=>s.state().dirty||s.state().saving)){event.preventDefault();event.returnValue='';}});
 async function legacyTasks(){
  const result=await api('/legacy/tasks');const tasks=list(result,'tasks');
- modal('已授权历史任务 · 只读',el('div',{},note('Native / Web 旧标识与工作台资产标识独立保存。仅显示服务端明确授权的项目映射。'),tasks.length?tasks.map(t=>el('article',{class:'card'},el('strong',{},`${text(t.legacyRef?.kind)} / ${text(t.legacyRef?.taskId)}`),note(`${text(t.appId)} · ${text(t.platform)} · ${text(t.deviceId)} · 构建 ${text(t.build)} · ${text(t.logDate)}`),pre(t),button('读取已知详情 ID',()=>legacyDetail(t)))):empty('没有已授权历史任务。')));
+ modal('已授权历史任务 · 只读',el('div',{},note('Native / Web 旧标识与工作台资产标识独立保存。仅显示服务端明确授权的项目映射。'),tasks.length?tasks.map(t=>el('article',{class:'card'},el('strong',{},`${text(t.legacyRef?.kind)} / ${text(t.legacyRef?.taskId)}`),note(`${text(t.appId)} · ${text(t.platform)} · ${text(t.deviceId)} · 构建 ${text(t.build)} · ${text(t.logDate)}`),pre(t),t.legacyRef?.kind==='web'?button('查询 Web 日志',()=>legacyWebIndexes(t)):null,button('读取已知详情 ID',()=>legacyDetail(t)))):empty('没有已授权历史任务。')));
 }
-function legacyDetail(taskRecord){
+function legacyWebIndexes(task,keyword='',indexes=[]){
+ const id=encodeURIComponent(task.legacyRef.taskId);
+ modal('查询 Web 日志',el('div',{},form([field('keyword','日志关键词',keyword)],'筛选',async v=>{
+  const rows=await api(`/legacy/tasks/web/${id}/indexes?keyword=${encodeURIComponent(v.keyword)}`);
+  legacyWebIndexes(task,v.keyword,list(rows,'indexes'));
+ }),note(`匹配 ${indexes.length} 条`),indexes.map(row=>button(`日志 ID ${row.detailId} · 类型 ${row.logType}`,()=>legacyDetail(task,String(row.detailId))))));
+}
+function legacyDetail(taskRecord,detailId=''){
  const ref=taskRecord.legacyRef;
- modal('历史任务详情 · '+text(ref?.taskId),form([note('输入该历史任务的原始详情 ID；不会转成工作台 eventId。'),field('detailId','原始详情 ID')],'读取原始详情',async v=>{
+ modal('历史任务详情 · '+text(ref?.taskId),form([note('输入该历史任务的原始详情 ID；不会转成工作台 eventId。'),field('detailId','原始详情 ID',detailId)],'读取原始详情',async v=>{
   if(!v.detailId.trim())throw new Error('请输入历史详情 ID');
   const detail=await api(`/legacy/tasks/${encodeURIComponent(ref.kind)}/${encodeURIComponent(ref.taskId)}/details/${encodeURIComponent(v.detailId.trim())}`);
   modal('历史详情 · 只读',el('div',{},pre(detail),issue()?button('作为人工材料加入当前调查',async()=>{await api(`/issues/${issue().id}/evidence`,{method:'POST',body:{kind:'manual',label:`历史 ${ref.kind} / ${ref.taskId} / ${v.detailId}`,originRef:{legacyRef:detail.legacyRef},content:JSON.stringify(detail)}});$('dialog').close();await refresh();}):null,note('历史材料作为未核验人工材料保存，并保留独立原始标识。')));

@@ -2,6 +2,7 @@ package workbench
 
 import (
 	"encoding/json"
+	"logan/servergo/biz/model"
 	"logan/servergo/internal/workbench/connectors"
 	"strconv"
 	"strings"
@@ -142,6 +143,21 @@ func (q *request) route() (any, int, *apiError) {
 			}
 
 		case "legacy":
+			if len(parts) == 5 && parts[1] == "tasks" && parts[2] == "web" && parts[4] == "indexes" && method == "GET" {
+				taskID, err := strconv.ParseInt(parts[3], 10, 64)
+				if err != nil || taskID <= 0 {
+					return nil, 0, fail(422, "LEGACY_ID_INVALID", "Use original decimal task ID")
+				}
+				var indexes []model.WebIndex
+				if e := q.external(func() error {
+					var err error
+					indexes, err = q.s.cfg.Legacy.WebIndexes(q.r.Context(), q.project, taskID, q.r.URL.Query().Get("keyword"))
+					return err
+				}); e != nil {
+					return nil, 0, e
+				}
+				return indexes, 200, nil
+			}
 			if len(parts) == 6 && parts[1] == "tasks" && parts[4] == "details" && method == "GET" {
 				if q.s.cfg.Legacy == nil {
 					return nil, 0, fail(503, "CONNECTOR_UNCONFIGURED", "Read-only legacy adapter is not configured")
