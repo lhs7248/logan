@@ -47,15 +47,17 @@ func TestLogReadingPreservesOriginalOrderForEqualAndUnknownTimes(t *testing.T) {
 			}
 			_, o = req(t, s, "POST", "/exports", "p", "export-order", "", Record{"kind": "events", "runId": run})
 			exp := str(data(t, o)["id"])
-			s.mu.Lock()
-			payload := record(s.state.bucket("exports")[exp]["payload"])
+			payload := downloadEvents(t, s, exp)
+			if len(sliceOf(payload["events"])) != 12 {
+				t.Fatal("incomplete export")
+			}
 			for i, v := range sliceOf(payload["events"]) {
 				if num(record(v)["line"]) != i+1 {
-					s.mu.Unlock()
+
 					t.Fatal("export reordered")
 				}
 			}
-			s.mu.Unlock()
+
 		})
 	}
 }

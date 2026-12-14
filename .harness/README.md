@@ -71,7 +71,7 @@ python3 .harness/run.py summarize --plan /tmp/harness-review-plan.json --report 
 - Bug 修复：[修复流程](workflows/bugfix.md)。
 - 修改 Harness：执行 check 和 self-test，维护 [登记表](manifest.json) 与 [预期行为案例](evals/cases.json)。
 
-实现与配置事实分别读取 [Go 说明](../Logan/ServerGo/README.md)、[Makefile](../Logan/ServerGo/Makefile)、[前端配置](../Logan/LoganSite/package.json)。迁移状态读取 [进度记录](../Logan/ServerGo/docs/progress.md)，不要在 Harness 重复维护版本号或已实现接口数。
+实现与配置事实分别读取 [Go 说明](../Logan/ServerGo/README.md)、[Makefile](../Logan/ServerGo/Makefile)、[工作台前端说明](../Logan/ServerGo/internal/workbenchui/README.md)。迁移状态读取 [进度记录](../Logan/ServerGo/docs/progress.md)，不要在 Harness 重复维护版本号或已实现接口数。
 
 ## 采用边界
 

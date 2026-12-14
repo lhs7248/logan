@@ -398,7 +398,7 @@ func (s *Server) launchTurn(tid string, in connectors.Investigation, authHash st
 	go func() {
 		defer s.jobs.Done()
 		defer cancel()
-		s.mu.Lock()
+		s.lockWriter()
 		turn := s.state.bucket("turns")[tid]
 		if turn["status"] != "queued" || s.closed {
 			delete(s.cancels, tid)
@@ -418,7 +418,7 @@ func (s *Server) launchTurn(tid string, in connectors.Investigation, authHash st
 		}
 		s.mu.Unlock()
 		answer, err := s.cfg.Model.Investigate(ctx, in)
-		s.mu.Lock()
+		s.lockWriter()
 		defer s.mu.Unlock()
 		delete(s.cancels, tid)
 		turn = s.state.bucket("turns")[tid]
@@ -564,7 +564,11 @@ func (q *request) external(fn func() error) *apiError {
 	epoch := q.s.epoch
 	q.s.mu.Unlock()
 	err := fn()
-	q.s.mu.Lock()
+	if q.r.Method == "GET" {
+		q.s.mu.Lock()
+	} else {
+		q.s.lockWriter()
+	}
 	if q.s.closed || q.s.unhealthy != nil {
 		q.staleExternal = true
 		return fail(503, "STORE_UNAVAILABLE", "Store closed during connector request")

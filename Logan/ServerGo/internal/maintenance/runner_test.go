@@ -22,6 +22,7 @@ type fakeRepo struct {
 	objects                          []Object
 	codes                            []string
 	renewed                          chan struct{}
+	rawCutoff, detailCutoff          int64
 }
 
 func (f *fakeRepo) event(s string) { f.mu.Lock(); defer f.mu.Unlock(); f.events = append(f.events, s) }
@@ -65,6 +66,11 @@ func (f *fakeRepo) Prune(ctx context.Context, _ Lease, _ int64, _ int, _ string)
 		return Counts{}, errors.New("oversized retention task")
 	}
 	return Counts{}, nil
+}
+func (f *fakeRepo) PruneDetails(_ context.Context, _ Lease, raw, detail int64, _ int, _ string) (int, error) {
+	f.event("prune details")
+	f.rawCutoff, f.detailCutoff = raw, detail
+	return 1, nil
 }
 func (f *fakeRepo) Sweep(context.Context, Lease, string, int64, int) (int, error) {
 	f.event("sweep")
@@ -112,6 +118,27 @@ func (f *fakeStore) Delete(ctx context.Context, _ string) error {
 }
 func testConfig() Config {
 	return Config{Scope: "scope", Interval: time.Second, RunTimeout: time.Second, LeaseTTL: 60 * time.Millisecond, ObjectLeaseTTL: 100 * time.Millisecond, Retention: 24 * time.Hour, OrphanAge: time.Hour, RetryDelay: time.Millisecond, Batch: 1}
+}
+
+func TestRunnerSplitRetentionCutoffs(t *testing.T) {
+	r := &fakeRepo{}
+	cfg := testConfig()
+	cfg.Retention = 30 * 24 * time.Hour
+	cfg.DetailRetention = 15 * 24 * time.Hour
+	runner, err := NewRunner(r, &fakeStore{repo: r}, cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := runner.RunOnce(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if r.rawCutoff == 0 || r.detailCutoff-r.rawCutoff != (15*24*time.Hour).Milliseconds() {
+		t.Fatalf("split cutoffs: %d %d", r.rawCutoff, r.detailCutoff)
+	}
+	cfg.DetailRetention = cfg.Retention + time.Hour
+	if _, err := NewRunner(r, &fakeStore{repo: r}, cfg); err == nil {
+		t.Fatal("invalid detail retention accepted")
+	}
 }
 func TestTrackedPutIntentFirst(t *testing.T) {
 	for _, fail := range []bool{false, true} {

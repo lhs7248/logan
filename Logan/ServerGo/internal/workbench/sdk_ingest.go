@@ -2,10 +2,10 @@ package workbench
 
 import (
 	"crypto/subtle"
-	"encoding/base64"
+
 	"encoding/json"
 	"errors"
-	"io"
+
 	"net/http"
 	"net/url"
 	"regexp"
@@ -58,7 +58,27 @@ func ValidateSDKConfig(cfg Config) error {
 
 var sdkUploadID = regexp.MustCompile(`^[A-Za-z0-9._:-]{1,128}$`)
 
+// ServeProjectUpload keeps the SDK response compact on the original upload URLs.
+// The caller selects the protocol from the matched route, never from client metadata.
+func (s *Server) ServeProjectUpload(w http.ResponseWriter, r *http.Request, web bool) {
+	trace := id()
+	w.Header().Set("X-Trace-ID", trace)
+	w.Header().Set("Cache-Control", "no-store")
+	s.ingestSDK(w, r, trace, web, func(receipt Record) {
+		var data any = receipt["id"]
+		if web {
+			data = true
+		}
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(Record{"code": 200, "msg": nil, "data": data})
+	})
+}
+
 func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) {
+	s.ingestSDK(w, r, trace, r.URL.Path == SDKWebPath, func(receipt Record) { s.writeSDK(w, trace, receipt) })
+}
+
+func (s *Server) ingestSDK(w http.ResponseWriter, r *http.Request, trace string, web bool, accepted func(Record)) {
 	reject := func(e *apiError) { writeError(w, trace, e) }
 	var client *SDKClient
 	supplied := r.Header.Get("X-Logan-Upload-Token")
@@ -67,7 +87,7 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 			client = &s.cfg.SDKClients[i]
 		}
 	}
-	if client == nil {
+	if client == nil || len(r.Header.Values("X-Logan-Upload-Token")) != 1 {
 		reject(fail(401, "UNAUTHENTICATED", "An application upload credential is required"))
 		return
 	}
@@ -75,7 +95,6 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 		reject(fail(405, "METHOD_NOT_ALLOWED", "Use POST"))
 		return
 	}
-	web := r.URL.Path == SDKWebPath
 	if !web && !s.cfg.Protocols.NativeReady() {
 		reject(fail(503, "CONNECTOR_UNCONFIGURED", "Native decoder key/IV are not configured"))
 		return
@@ -113,12 +132,13 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 		reject(fail(429, "IMPORT_CAPACITY", "Two uploads are active"))
 		return
 	}
-	body, err := io.ReadAll(io.LimitReader(r.Body, s.cfg.MaxSDKBytes+1))
-	if err != nil || int64(len(body)) > s.cfg.MaxSDKBytes {
+	body, err := readUpload(r.Body, s.cfg.MaxSDKBytes)
+	if err != nil || body.size > s.cfg.MaxSDKBytes {
 		reject(fail(413, "BODY_TOO_LARGE", "SDK body exceeds configured limit"))
 		return
 	}
-	if len(body) == 0 {
+	defer body.file.Close()
+	if body.size == 0 {
 		reject(fail(422, "EMPTY_FILE", "SDK body is empty"))
 		return
 	}
@@ -127,12 +147,13 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 			reject(fail(503, "CONNECTOR_UNCONFIGURED", "Web private key is not configured"))
 			return
 		}
-		var report struct{ DeviceID, FileDate, LogArray, AppID, ProjectID string }
-		if json.Unmarshal(body, &report) != nil || report.LogArray == "" {
+		var report struct{ DeviceID, FileDate, LogArray, AppID, ProjectID, Environment string }
+		dec := json.NewDecoder(body.reader())
+		if dec.Decode(&report) != nil || !jsonEnd(dec) || report.LogArray == "" {
 			reject(fail(422, "SDK_METADATA", "Web report with logArray required"))
 			return
 		}
-		if (report.ProjectID != "" && report.ProjectID != client.ProjectID) || (report.AppID != "" && report.AppID != client.AppID) {
+		if (report.ProjectID != "" && report.ProjectID != client.ProjectID) || (report.AppID != "" && report.AppID != client.AppID) || (report.Environment != "" && report.Environment != client.Environment) {
 			reject(fail(403, "SDK_SCOPE", "Report contradicts upload scope"))
 			return
 		}
@@ -157,14 +178,28 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 		reject(fail(422, "SDK_METADATA", "fileDate must use YYYY-MM-DD"))
 		return
 	}
-	meta := Record{"projectId": client.ProjectID, "clientId": client.ID, "device": device, "fileDate": date, "platform": platform, "app": client.AppID, "environment": client.Environment, "version": version, "buildVersion": build, "bundleVersion": bundle, "rawHash": digest(body)}
+	meta := Record{"projectId": client.ProjectID, "clientId": client.ID, "device": device, "fileDate": date, "platform": platform, "app": client.AppID, "environment": client.Environment, "version": version, "buildVersion": build, "bundleVersion": bundle, "rawHash": body.hash}
 	fingerprint, _ := json.Marshal(meta)
 	hash := digest(fingerprint)
 	replayKey := uploadID
 	if replayKey == "" {
 		replayKey = hash
 	}
-	s.mu.Lock()
+	files := []uploadFile{body}
+	finish, problem := s.stageBlobs(r.Context(), client.ProjectID, files, func() bool {
+		for _, receipt := range s.state.Objects["sdkUploads"] {
+			if receipt["projectId"] == client.ProjectID && receipt["clientId"] == client.ID && receipt["uploadKey"] == replayKey {
+				return true
+			}
+		}
+		return false
+	})
+	if problem != nil {
+		reject(problem)
+		return
+	}
+	defer finish()
+	s.lockWriter()
 	defer s.mu.Unlock()
 	if s.closed || s.unhealthy != nil {
 		reject(fail(503, "STORE_UNAVAILABLE", "Persistent store is unavailable"))
@@ -181,20 +216,19 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 				reject(fail(410, "SOURCE_EXPIRED", "Original upload expired"))
 				return
 			}
-			s.writeSDK(w, trace, receipt)
+			accepted(receipt)
 			return
 		}
 	}
-	before := s.state
-	s.state = clone(before)
-	s.purgeExpired()
-	rollback := func(e *apiError) { s.state = before; reject(e) }
-	// Keep the original SDK packet and force its protocol on every parse.
-	stored := 0
-	for _, raw := range s.state.bucket("raw") {
-		stored += num(raw["size"])
+	if files[0].key == "" {
+		reject(fail(409, "RETRY_REQUIRED", "Receipt changed during retry"))
+		return
 	}
-	if stored+len(body) > 256<<20 {
+	before := s.beginChange()
+	s.purgeExpired()
+	rollback := func(e *apiError) { s.rollbackChange(before); reject(e) }
+	// Keep the original SDK packet and force its protocol on every parse.
+	if s.rawFull(client.ProjectID, body.size) {
 		rollback(fail(507, "STORE_CAPACITY", "Raw storage capacity reached"))
 		return
 	}
@@ -202,8 +236,8 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 	if platform == "ios" {
 		build = bundle
 	}
-	a := s.state.add("assets", client.ProjectID, Record{"name": date + suffix, "origin": "sdk", "declaredFormat": format, "identitySource": "sdk_reported", "originalEncrypted": true, "sdkReceiptId": receipt["id"], "sdkClientId": client.ID, "provenance": Record{"receiptId": receipt["id"], "clientId": client.ID, "scopeSource": "configured_credential", "deviceSource": "sdk_reported", "buildSource": "sdk_reported", "platformSource": "sdk_reported"}, "platform": platform, "device": device, "fileDate": date, "app": client.AppID, "environment": client.Environment, "version": version, "build": build, "rawHash": digest(body), "size": len(body), "expiresAt": time.Now().Add(s.cfg.Retention).UTC().Format(time.RFC3339Nano), "revision": 1, "issueId": ""})
-	s.state.bucket("raw")[str(a["id"])] = Record{"projectId": client.ProjectID, "content": base64.StdEncoding.EncodeToString(body), "size": len(body)}
+	a := s.state.add("assets", client.ProjectID, Record{"name": date + suffix, "origin": "sdk", "declaredFormat": format, "identitySource": "sdk_reported", "originalEncrypted": true, "sdkReceiptId": receipt["id"], "sdkClientId": client.ID, "provenance": Record{"receiptId": receipt["id"], "clientId": client.ID, "scopeSource": "configured_credential", "deviceSource": "sdk_reported", "buildSource": "sdk_reported", "platformSource": "sdk_reported"}, "platform": platform, "device": device, "fileDate": date, "app": client.AppID, "environment": client.Environment, "version": version, "build": build, "rawHash": body.hash, "size": int(body.size), "expiresAt": time.Now().Add(s.cfg.Retention).UTC().Format(time.RFC3339Nano), "revision": 1, "issueId": ""})
+	s.linkBlob(a, files[0])
 	q := request{s: s, project: client.ProjectID}
 	run, _, e := q.startParse(a, Record{"format": format, "mode": "strict"})
 	if e != nil {
@@ -213,19 +247,18 @@ func (s *Server) serveSDK(w http.ResponseWriter, r *http.Request, trace string) 
 	receipt["assetId"] = a["id"]
 	receipt["runId"] = record(run)["id"]
 	receipt["expiresAt"] = a["expiresAt"]
-	b, _ := json.Marshal(s.state)
-	if int64(len(b)) > s.cfg.MaxStateBytes {
+	if s.overCapacity() {
 		rollback(fail(507, "STORE_CAPACITY", "State capacity reached"))
 		return
 	}
 	if err = s.store.Save(s.state); err != nil {
-		s.state = before
+		s.rollbackChange(before)
 		s.unhealthy = err
 		reject(fail(503, "STORE_UNAVAILABLE", "Upload commit failed"))
 		return
 	}
 	s.epoch++
-	s.writeSDK(w, trace, receipt)
+	accepted(receipt)
 	for _, start := range q.afterCommit {
 		start()
 	}

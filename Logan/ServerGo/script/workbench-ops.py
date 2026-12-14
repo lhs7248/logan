@@ -4,6 +4,7 @@ import argparse
 import fcntl
 import hashlib
 import json
+import re
 import os
 from pathlib import Path
 import shutil
@@ -54,6 +55,27 @@ def validate_payload(files):
             raise ValueError('invalid auth grants')
 
 
+def raw_files(files, data=None):
+    objects = json.loads(files['data/state.json'])['objects']
+    expected = set()
+    for aid, ref in objects.get('rawObjects', {}).items():
+        key = ref.get('key')
+        if ref.get('backend') != 'local':
+            raise ValueError('external objects require a coordinated object backup')
+        if not isinstance(key, str) or not re.fullmatch(r'raw-[0-9a-f]{32}', key):
+            raise ValueError('invalid raw key')
+        name = 'data/raw-objects/' + key
+        asset = objects.get('assets', {}).get(aid, {})
+        if data is not None:
+            files[name] = checked(data / 'raw-objects' / key).read_bytes()
+        value = files.get(name)
+        if value is None or len(value) != ref.get('size') or hashlib.sha256(value).hexdigest() != asset.get('rawHash'):
+            raise ValueError('missing or damaged raw object')
+        expected.add(name)
+    if expected != {name for name in files if name.startswith('data/raw-objects/')}:
+        raise ValueError('unexpected raw object')
+
+
 def write_private(path, data):
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     with path.open('xb') as f:
@@ -66,6 +88,8 @@ def write_private(path, data):
 def materialize(output, files):
     output.mkdir(mode=0o700)
     try:
+        # Nested raw object paths can precede state.json in sorted manifests.
+        (output / "data").mkdir(mode=0o700)
         for name, value in files.items():
             write_private(output / name, value)
         directories = sorted((p for p in output.rglob('*') if p.is_dir()), key=lambda p: len(p.parts), reverse=True)
@@ -102,6 +126,7 @@ def backup(data_dir, auth_file, output, config_files):
                 raise ValueError('duplicate configuration basename')
             files[name] = source.read_bytes()
         validate_payload(files)
+        raw_files(files, data)
         manifest = {'version': 1, 'files': {name: hashlib.sha256(value).hexdigest() for name, value in files.items()}}
         files['manifest.json'] = (json.dumps(manifest, sort_keys=True) + '\n').encode()
         materialize(output, files)
@@ -118,7 +143,7 @@ def verify(backup_dir):
     files = {}
     for name, digest in manifest['files'].items():
         p = Path(name)
-        if name not in ('data/state.json', 'auth.json') and not (len(p.parts) == 2 and p.parts[0] == 'config' and p.parts[1] not in ('.', '..')):
+        if name not in ('data/state.json', 'auth.json') and not re.fullmatch(r'data/raw-objects/raw-[0-9a-f]{32}', name) and not (len(p.parts) == 2 and p.parts[0] == 'config' and p.parts[1] not in ('.', '..')):
             raise ValueError('unsafe manifest path')
         if p.is_absolute() or '..' in p.parts or str(p) != name:
             raise ValueError('unsafe manifest path')
@@ -129,6 +154,7 @@ def verify(backup_dir):
     if not {'data/state.json', 'auth.json'} <= files.keys():
         raise ValueError('incomplete backup')
     validate_payload(files)
+    raw_files(files)
     return files
 
 

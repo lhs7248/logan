@@ -55,6 +55,14 @@ func (r *budgetReader) Read(p []byte) (int, error) {
 	return n, err
 }
 func (d *NativeDecoder) Decode(ctx context.Context, src io.Reader, dst io.Writer) error {
+	return d.decode(ctx, src, dst, false)
+}
+
+// DecodeStrict requires contiguous frames with the SDK trailer on every frame.
+func (d *NativeDecoder) DecodeStrict(ctx context.Context, src io.Reader, dst io.Writer) error {
+	return d.decode(ctx, src, dst, true)
+}
+func (d *NativeDecoder) decode(ctx context.Context, src io.Reader, dst io.Writer, strict bool) error {
 	r := bufio.NewReader(&budgetReader{ctx: ctx, r: src, left: d.limits.MaxInput})
 	block, _ := aes.NewCipher(d.key)
 	for {
@@ -69,6 +77,9 @@ func (d *NativeDecoder) Decode(ctx context.Context, src io.Reader, dst io.Writer
 			return err
 		}
 		if marker != 1 {
+			if strict {
+				return ErrFrame
+			}
 			continue
 		}
 		var header [4]byte
@@ -84,6 +95,12 @@ func (d *NativeDecoder) Decode(ctx context.Context, src io.Reader, dst io.Writer
 		}
 		if err := d.frame(ctx, r, dst, block, length); err != nil {
 			return err
+		}
+		if strict {
+			trailer, err := r.ReadByte()
+			if err != nil || trailer != 0 {
+				return ErrFrame
+			}
 		}
 	}
 }

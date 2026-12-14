@@ -11,7 +11,7 @@
 | `/logan/` | 代理原有 SDK API，并补全 `/logan-web` 前缀 |
 | `/logan-web/logan/` | 代理已有完整路径的 SDK 请求 |
 
-使用下文的私密环境文件及密钥目录。统一模式另需在密钥目录中放置 `workbench-auth.json`（仅运行用户可读），并提前执行 `sql/workbench/001_state.sql`（首次创建工作台 MySQL 表）。准备一个运行用户 UID/GID 10001 拥有的私有持久化目录。
+使用下文的私密环境文件及密钥目录。统一模式另需在密钥目录中放置 `workbench-auth.json`（仅运行用户可读），并按[分表部署说明](../docs/workbench-records.md)完成 001 至 003 建表、存量转换及索引回填。准备一个运行用户 UID/GID 10001 拥有的私有持久化目录。
 
 在 `go.env` 中设置 `WORKBENCH_MYSQL_DSN` 和唯一的 `WORKBENCH_NAMESPACE`，保持 `WORKBENCH_PROFILE` 为空以启用现有 MySQL 模式。需要查询已授权的统一日志任务时，配置 `WORKBENCH_LEGACY_CONFIG_FILE=/run/logan-secrets/legacy.json`。该文件的 BaseURL 为 `http://127.0.0.1:8080/logan-web`，Mappings 使用实际项目和任务归属。若需人工导入 Web 加密包，另设 `WORKBENCH_WEB_PRIVATE_KEY_FILE=/run/logan-secrets/web-rsa.pem`。
 

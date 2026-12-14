@@ -26,6 +26,7 @@ type Repository interface {
 	Renew(context.Context, Lease, time.Duration) error
 	Release(context.Context, Lease) error
 	Prune(context.Context, Lease, int64, int, string) (Counts, error)
+	PruneDetails(context.Context, Lease, int64, int64, int, string) (int, error)
 	Sweep(context.Context, Lease, string, int64, int) (int, error)
 	Claim(context.Context, Lease, string, time.Duration, int) ([]Object, error)
 	Finish(context.Context, Lease, Object, string, time.Duration) error

@@ -44,3 +44,6 @@ Carthage
 # Runtime state and secrets for the server-backed workbench
 **/workbench-data/
 **/workbench-auth.json
+
+# Local environment retained from retired frontend
+/Logan/LoganSite/.env.development

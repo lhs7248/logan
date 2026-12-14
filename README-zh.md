@@ -13,23 +13,13 @@ Logan 是美团点评集团推出的大前端日志系统。名称是 Log 和 An
 
 原型串联日志上传、解析阅读、源码证据、补采推送追踪、AI 调查、验证和回写工单，当前为本地模拟。进入 `prototypes/logan-investigation` 后运行 `node server.js` 可预览，运行 `node --test *.test.js` 可验证状态与交互模型；不连接真实推送、模型或外部工单。
 
-# 总览
+## Logan 1.0 整体架构
 
-Logan 开源的是一整套日志体系，包括日志的收集存储，上报分析以及可视化展示。我们提供了五个组件，包括端上日志收集存储 、[iOS SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/iOS)、[Android SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Example/Logan-Android)、[Web SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/WebSDK)，后端日志存储分析 [Server](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/Server)，日志分析平台 [LoganSite](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/LoganSite)。并且提供了一个 Flutter 插件[Flutter 插件](https://github.com/Meituan-Dianping/Logan/tree/master/Flutter)
+[架构图与 P0 路线](docs/architecture.md) 收录系统、Go 分层、存储、采集解析、前端和部署六张图，并标明当前实现与改造目标。
 
-**整体架构**
+Logan 1.0 采用一个 Web 工作台和一个模块化 Go 服务。API、业务逻辑和后台 Worker 在同一进程运行。MySQL 保存结构化数据和 Web 原始包，OSS 保存移动端原始文件。
 
-![Logan](https://mss-shon.sankuai.com/v1/mss_7d6cd84b52d543248bbb734abd392e9a/logan-open-source/logan_arch.png)
-
-# 效果演示
-
-**日志筛选**
-
-![Logan](./img/logan_list_filter.gif)
-
-**日志详情**
-
-![Logan](./img/logan_detail.gif)
+客户端入口包括 [iOS](Logan/iOS)、[Android](Example/Logan-Android/logan)、[Web SDK](Logan/WebSDK) 和 [Flutter 插件](Flutter)。
 
 # 快速开始
 
@@ -135,84 +125,9 @@ const reportResult = await Logan.report({
 [Web SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/WebSDK)
 
 
-## Server
+## Go 服务与 Web 工作台
 
-### Server 接入文档
-
-[Server](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/Server)
-
-
-## LoganSite
-
-### 环境要求
-```
-Node: ^10.15.3
-yarn: ^1.15.2 或 npm ^6.12.0
-```
-
-### 安装
-
-#### 本地运行
-
-首先，clone仓库到本地。
-
-在LoganSite根目录下创建文件`.env.development`，并在其中指定`API_BASE_URL`环境变量指向：
-
-```bash
-API_BASE_URL=http://location/to/your/server:port
-```
-
-然后执行以下命令：
-
-```
-$ cd $LOGAN_SITE
-$ npm install
-$ npm run start
-```
-
-或
-
-```
-$ cd $LOGAN_SITE
-$ yarn
-$ yarn start
-```
-
-#### 构建
-
-首先，clone仓库到本地。
-
-将 LoganSite/src/common/api.js 中第四行
-
-```javascript
-const BASE_URL = process.defineEnv.API_BASE_URL;
-```
-
-中 BASE_URL 指向的部分替换成后端服务部署的地址：
-
-```javascript
-const BASE_URL = "http://location/to/your/server:port"
-```
-
-然后执行以下命令：
-
-```
-$ cd $LOGAN_SITE
-$ npm install
-$ npm run build
-```
-
-或
-
-```
-$ cd $LOGAN_SITE
-$ yarn
-$ yarn build
-```
-### LoganSite 接入文档
-
-[LoganSite](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/LoganSite)
-
+按 [Go 服务说明](Logan/ServerGo/README.md) 和 [统一部署指南](Logan/ServerGo/deploy/README.md) 配置服务。Nginx 从 `/workbench/` 提供工作台页面，将 API 请求转发至 Go。[Java 服务](Logan/Server) 用于兼容性对照。
 
 # 最佳实践
 

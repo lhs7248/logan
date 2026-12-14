@@ -16,6 +16,8 @@ import (
 
 type Record map[string]any
 type State struct {
+	pending     *eventStage
+	cold        *coldState
 	Objects     map[string]map[string]Record `json:"objects"`
 	Idempotency map[string]Receipt           `json:"idempotency"`
 }

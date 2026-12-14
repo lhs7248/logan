@@ -28,13 +28,10 @@ class HarnessTest(unittest.TestCase):
             self.addCleanup(mock.stop)
         shutil.copytree(SCRIPT.parent, self.root / '.harness')
         (self.root / 'AGENTS.md').write_text('See [.harness](.harness/README.md)')
-        for name in ('README.md', 'Makefile', 'docs/progress.md'):
+        for name in ('README.md', 'Makefile', 'docs/progress.md', 'internal/workbenchui/README.md'):
             p = self.root / 'Logan/ServerGo' / name
             p.parent.mkdir(parents=True, exist_ok=True)
             p.touch()
-        p = self.root / 'Logan/LoganSite/package.json'
-        p.parent.mkdir(parents=True)
-        p.write_text('{}')
         for name in (
             'docs/product/2026-10-21-logan-workbench/product-design.md',
             'docs/product/2026-10-21-logan-workbench/aliyun-retrieval-flow.md',

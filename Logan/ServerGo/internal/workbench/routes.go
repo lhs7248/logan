@@ -23,6 +23,9 @@ func (q *request) route() (any, int, *apiError) {
 	}
 	if method == "GET" {
 		switch path {
+		case "/storage-usage":
+			raw, events := q.s.limits(q.project)
+			return Record{"rawBytes": q.s.state.rawUsage(q.project).project, "eventBytes": q.s.state.eventUsage(q.project).project, "maxRawBytes": raw, "maxEventBytes": events}, 200, nil
 		case "/legacy/tasks":
 			if q.s.cfg.Legacy == nil {
 				return nil, 0, fail(503, "CONNECTOR_UNCONFIGURED", "Read-only legacy adapter is not configured")
@@ -332,14 +335,7 @@ func (q *request) route() (any, int, *apiError) {
 						if e = q.permission("raw"); e != nil {
 							return nil, 0, e
 						}
-						raw, err := q.raw(a)
-						if err != nil {
-							return nil, 0, err
-						}
-						q.download = raw
-						q.filename = str(a["name"])
-						q.contentType = "application/octet-stream"
-						return nil, 200, nil
+						return q.rawDownload(a)
 					}
 				case "parse-runs":
 					if method == "POST" {
@@ -369,6 +365,8 @@ func (q *request) route() (any, int, *apiError) {
 				case "cancel":
 					if method == "POST" {
 						if run["status"] == "queued" || run["status"] == "running" {
+							clearParseLease(run)
+							run["revision"] = num(run["revision"]) + 1
 							run["status"] = "canceled"
 							run["finishedAt"] = now()
 							q.afterCommit = append(q.afterCommit, func() {
@@ -500,6 +498,7 @@ func (q *request) route() (any, int, *apiError) {
 				copy := clone(exp)
 				delete(copy, "content")
 				delete(copy, "payload")
+				delete(copy, "selection")
 				copy["status"] = "completed"
 				return copy, 200, nil
 			}
@@ -514,6 +513,9 @@ func (q *request) route() (any, int, *apiError) {
 				if q.expired(exp) {
 					return nil, 0, fail(410, "SOURCE_EXPIRED", "Export expired")
 				}
+				if exp["kind"] == "events" && exp["filterHash"] != nil {
+					return q.prepareEventExport(exp)
+				}
 				if exp["kind"] == "raw" {
 					if e := q.permission("raw"); e != nil {
 						return nil, 0, e
@@ -522,14 +524,7 @@ func (q *request) route() (any, int, *apiError) {
 					if e != nil {
 						return nil, 0, e
 					}
-					raw, e := q.raw(asset)
-					if e != nil {
-						return nil, 0, e
-					}
-					q.download = raw
-					q.filename = str(asset["name"])
-					q.contentType = "application/octet-stream"
-					return nil, 200, nil
+					return q.rawDownload(asset)
 				}
 				q.download = []byte(str(exp["content"]))
 				if exp["payload"] != nil {

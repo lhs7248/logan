@@ -17,13 +17,14 @@ import (
 func TestMetricsBounded(t *testing.T) {
 	r := New()
 	r.Maintenance("secret-key", "secret-key")
+	r.Maintenance("detail_retention", "success")
 	r.ObserveJob("native", "success", time.Second)
 	r.SetMaintenanceSnapshot(1, 2, 3, 4)
 	r.SetDBStats(sql.DBStats{OpenConnections: 7, InUse: 3, WaitCount: 5})
 	w := httptest.NewRecorder()
 	r.HTTPHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	s := w.Body.String()
-	for _, want := range []string{"logan_jobs_duration_seconds_count", "logan_db_connections{state=\"open\"} 7", "logan_maintenance_tasks{state=\"pending\"} 1"} {
+	for _, want := range []string{"logan_jobs_duration_seconds_count", "logan_db_connections{state=\"open\"} 7", "logan_maintenance_tasks{state=\"pending\"} 1", `logan_maintenance_operations_total{operation="detail_retention",result="success"} 1`} {
 		if !strings.Contains(s, want) {
 			t.Fatalf("missing %s: %s", want, s)
 		}

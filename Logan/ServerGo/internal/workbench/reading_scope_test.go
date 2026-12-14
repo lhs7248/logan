@@ -68,14 +68,10 @@ func TestPageAttemptScopeMatchesEventsHistogramAndExport(t *testing.T) {
 		t.Fatal(code, out)
 	}
 	exportID := str(data(t, out)["id"])
-	// Export content has a raw response, so inspect it using the durable saved export.
-	s.mu.Lock()
-	exp := clone(s.state.bucket("exports")[exportID])
-	s.mu.Unlock()
-	if exp["id"] == nil {
-		t.Fatal("export not saved")
+	payload := downloadEvents(t, s, exportID)
+	if len(sliceOf(payload["events"])) != 260 {
+		t.Fatal("incomplete export")
 	}
-	payload := record(exp["payload"])
 	if num(payload["total"]) != 260 || payload["filterHash"] != events["filterHash"] {
 		t.Fatal("export scope diverged", payload["total"])
 	}

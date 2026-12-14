@@ -73,7 +73,8 @@ Web启用时同样使用流式请求读取；HTTP读取时间取已启用协议�
 | 变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | LOGAN_MAINTENANCE_ENABLED | false | 开启持久化保留期和对象回收，要求 Native DB/OSS 与迁移 002 |
-| LOGAN_RETENTION | 168h | 按 add_time 判断的日志保留期 |
+| LOGAN_RETENTION | 168h | 按任务 add_time 判断原始日志及任务索引保留期；生产评估值 720h（30 天） |
+| LOGAN_DETAIL_RETENTION | 未设置 | 可选解析明细保留期，须小于等于 LOGAN_RETENTION；生产评估值 360h（15 天）。未设置或相同期限时保持原联动清理；维护默认关闭 |
 | LOGAN_MAINTENANCE_INTERVAL | 1m | 有界扫描间隔，启动立即执行 |
 | LOGAN_MAINTENANCE_TIMEOUT | 30s | 单轮预算 |
 | LOGAN_MAINTENANCE_BATCH | 100 | 每阶段数量上限，范围 1–1000 |

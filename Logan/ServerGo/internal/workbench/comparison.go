@@ -1,8 +1,9 @@
 package workbench
 
 import (
+	"context"
+	"database/sql"
 	"encoding/json"
-	"net/url"
 	"sort"
 )
 
@@ -22,72 +23,161 @@ func (q *request) compareRuns(left Record) (any, int, *apiError) {
 			return nil, 0, fail(409, "PARSE_ACTIVE", "Wait for both parse attempts to finish")
 		}
 	}
-	l, _, err := q.filtered(left, url.Values{})
-	if err != nil {
-		return nil, 0, err
+	f, e := q.eventFilter(left, nil)
+	if e != nil {
+		return nil, 0, e
 	}
-	r, _, err := q.filtered(right, url.Values{})
-	if err != nil {
-		return nil, 0, err
+	other, e := q.eventFilter(right, nil)
+	if e != nil {
+		return nil, 0, e
 	}
-	index := func(events []Record) map[int]Record {
-		out := map[int]Record{}
-		for _, event := range events {
-			out[num(event["line"])] = event
+	var diff comparison
+	diff.differences = []Record{}
+	if m, ok := q.s.store.(*MySQLStore); ok {
+		e = q.readRepository(f, func(ctx context.Context, _ eventRepository) error { return m.compareLines(ctx, f, other, &diff) })
+		if e != nil {
+			return nil, 0, e
 		}
-		return out
-	}
-	hash := func(event Record) string {
-		if event == nil {
-			return ""
+		right, e = q.get("parseRuns", other.run)
+		if e != nil {
+			return nil, 0, e
 		}
-		body, _ := json.Marshal(Record{"time": event["time"], "level": event["level"], "module": event["module"], "content": event["content"], "fields": event["fields"]})
-		return digest(body)
-	}
-	a, b := index(l), index(r)
-	positions := map[int]bool{}
-	for position := range a {
-		positions[position] = true
-	}
-	for position := range b {
-		positions[position] = true
-	}
-	lines := make([]int, 0, len(positions))
-	for line := range positions {
-		lines = append(lines, line)
-	}
-	sort.Ints(lines)
-	added, removed, changed, unchanged := 0, 0, 0, 0
-	differences := []Record{}
-	for _, line := range lines {
-		before, after := a[line], b[line]
-		kind := ""
-		switch {
-		case before == nil:
-			added++
-			kind = "added"
-		case after == nil:
-			removed++
-			kind = "removed"
-		case hash(before) != hash(after):
-			changed++
-			kind = "changed"
-		default:
-			unchanged++
+		if q.expired(right) {
+			return nil, 0, fail(410, "SOURCE_EXPIRED", "Parsed events expired")
 		}
-		if kind != "" && len(differences) < 1000 {
-			var beforeID, afterID any
-			if before != nil {
-				beforeID = before["id"]
+	} else {
+		type pair struct{ before, after Record }
+		pairs := map[int]pair{}
+		for _, ev := range q.s.state.bucket("events") {
+			if ev["projectId"] != q.project || ev["runId"] != f.run && ev["runId"] != other.run {
+				continue
 			}
-			if after != nil {
-				afterID = after["id"]
+			n := num(ev["line"])
+			pair := pairs[n]
+			if ev["runId"] == f.run {
+				pair.before = ev
 			}
-			differences = append(differences, Record{"line": line, "kind": kind, "leftEventId": beforeID, "rightEventId": afterID, "leftHash": hash(before), "rightHash": hash(after)})
+			if ev["runId"] == other.run {
+				pair.after = ev
+			}
+			pairs[n] = pair
+		}
+		lines := make([]int, 0, len(pairs))
+		for n := range pairs {
+			lines = append(lines, n)
+		}
+		sort.Ints(lines)
+		for _, n := range lines {
+			pair := pairs[n]
+			diff.add(n, pair.before, pair.after)
 		}
 	}
 	summary := func(run Record) Record {
 		return Record{"id": run["id"], "status": run["status"], "format": run["format"], "mode": run["mode"], "parserVersion": run["parserVersion"], "eventCount": run["eventCount"], "errorCount": run["errorCount"], "errors": run["errors"]}
 	}
-	return Record{"assetId": left["assetId"], "sameAsset": true, "left": summary(left), "right": summary(right), "addedCount": added, "removedCount": removed, "changedCount": changed, "unchangedCount": unchanged, "differences": differences, "truncated": len(differences) < added+removed+changed}, 200, nil
+	return Record{"assetId": left["assetId"], "sameAsset": true, "left": summary(left), "right": summary(right), "addedCount": diff.added, "removedCount": diff.removed, "changedCount": diff.changed, "unchangedCount": diff.unchanged, "differences": diff.differences, "truncated": len(diff.differences) < diff.added+diff.removed+diff.changed}, 200, nil
+}
+
+type comparison struct {
+	added, removed, changed, unchanged int
+	differences                        []Record
+}
+
+func eventDigest(ev Record) string {
+	if ev == nil {
+		return ""
+	}
+	body, _ := json.Marshal(Record{"time": ev["time"], "level": ev["level"], "module": ev["module"], "content": ev["content"], "fields": ev["fields"]})
+	return digest(body)
+}
+func (d *comparison) add(line int, before, after Record) {
+	var l, r string
+	kind := ""
+	switch {
+	case before == nil:
+		d.added++
+		kind = "added"
+	case after == nil:
+		d.removed++
+		kind = "removed"
+	default:
+		l, r = eventDigest(before), eventDigest(after)
+		if l == r {
+			d.unchanged++
+			return
+		}
+		d.changed++
+		kind = "changed"
+	}
+	if len(d.differences) >= 1000 {
+		return
+	}
+	if l == "" {
+		l = eventDigest(before)
+	}
+	if r == "" {
+		r = eventDigest(after)
+	}
+	d.differences = append(d.differences, Record{"line": line, "kind": kind, "leftEventId": before["id"], "rightEventId": after["id"], "leftHash": l, "rightHash": r})
+}
+
+// Materialize only the union of line numbers. The two indexed lookups run
+// in a single statement snapshot. Equal lines never transfer their bodies.
+// Keep the Go digest for the public hash and for JSON encoding differences.
+func (m *MySQLStore) compareLines(ctx context.Context, left, right eventFilter, d *comparison) error {
+	const query = `SELECT positions.line_no,
+ CASE WHEN a.key_hash IS NULL THEN 'added'
+      WHEN b.key_hash IS NULL THEN 'removed'
+      WHEN CAST(JSON_EXTRACT(CONVERT(a.payload USING utf8mb4),'$.time','$.level','$.module','$.content','$.fields') AS BINARY)
+         = CAST(JSON_EXTRACT(CONVERT(b.payload USING utf8mb4),'$.time','$.level','$.module','$.content','$.fields') AS BINARY)
+      THEN 'unchanged' ELSE 'candidate' END AS classification,
+ IF((SELECT classification)='unchanged',NULL,a.payload),
+ IF((SELECT classification)='unchanged',NULL,b.payload)
+ FROM (SELECT DISTINCT line_no FROM wb_event FORCE INDEX(run_line)
+ WHERE namespace=? AND project_id=? AND run_id IN (?,?)) AS positions
+ LEFT JOIN wb_event a FORCE INDEX(run_line)
+ ON a.namespace=? AND a.project_id=? AND a.run_id=? AND a.line_no=positions.line_no
+ LEFT JOIN wb_event b FORCE INDEX(run_line)
+ ON b.namespace=? AND b.project_id=? AND b.run_id=? AND b.line_no=positions.line_no
+ ORDER BY positions.line_no`
+	rows, err := m.reader.QueryContext(ctx, query, m.namespace, left.project, left.run, right.run, m.namespace, left.project, left.run, m.namespace, left.project, right.run)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var n int
+		var kind string
+		var a, b sql.RawBytes
+		if err := rows.Scan(&n, &kind, &a, &b); err != nil {
+			return err
+		}
+		if kind == "unchanged" {
+			d.unchanged++
+			continue
+		}
+		if len(d.differences) >= 1000 {
+			if kind == "added" {
+				d.added++
+				continue
+			}
+			if kind == "removed" {
+				d.removed++
+				continue
+			}
+		}
+		var before, after Record
+		if a != nil {
+			if err := json.Unmarshal(a, &before); err != nil {
+				return err
+			}
+		}
+		if b != nil {
+			if err := json.Unmarshal(b, &after); err != nil {
+				return err
+			}
+		}
+		d.add(n, before, after)
+	}
+	return rows.Err()
 }

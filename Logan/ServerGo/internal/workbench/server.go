@@ -21,6 +21,9 @@ import (
 const Base = "/logan-web/api/workbench/v1"
 
 type Project struct {
+	MaxRawBytes   int64 `json:"maxRawBytes,omitempty"`
+	MaxEventBytes int64 `json:"maxEventBytes,omitempty"`
+
 	ID           string `json:"id"`
 	Name         string `json:"name"`
 	Demo         bool   `json:"demo"`
@@ -33,24 +36,36 @@ type Token struct {
 	Permissions []string          `json:"permissions"`
 }
 type Config struct {
-	SDKClients    []SDKClient `json:"sdkClients"`
-	MaxSDKBytes   int64       `json:"maxSDKBytes"`
-	Dir           string
-	Store         Persistence
-	Projects      []Project `json:"projects"`
-	Tokens        []Token   `json:"tokens"`
-	Push          *connectors.Push
-	Source        *connectors.Source
-	Model         *connectors.Model
-	Protocols     *connectors.Protocols
-	Legacy        *connectors.Legacy
-	MaxFileBytes  int64
-	MaxBatchBytes int64
-	MaxEvents     int
-	MaxStateBytes int64
-	Retention     time.Duration
+	MaxRawBytes      int64 `json:"maxRawBytes,omitempty"`
+	MaxEventBytes    int64 `json:"maxEventBytes,omitempty"`
+	MaxMetadataBytes int64 `json:"maxMetadataBytes"`
+
+	ParseTimeout   time.Duration `json:"-"`
+	ParseQueueSize int           `json:"parseQueueSize"`
+	Blobs          BlobStore     `json:"-"`
+	BlobID         string        `json:"-"`
+	SDKClients     []SDKClient   `json:"sdkClients"`
+	MaxSDKBytes    int64         `json:"maxSDKBytes"`
+	Dir            string
+	Store          Persistence
+	Projects       []Project `json:"projects"`
+	Tokens         []Token   `json:"tokens"`
+	Push           *connectors.Push
+	Source         *connectors.Source
+	Model          *connectors.Model
+	Protocols      *connectors.Protocols
+	Legacy         *connectors.Legacy
+	MaxFileBytes   int64
+	MaxBatchBytes  int64
+	MaxEvents      int
+	MaxStateBytes  int64
+	Retention      time.Duration
 }
 type Server struct {
+	parseWake   chan struct{}
+	activeBlobs map[string]bool
+	reapMu      sync.Mutex
+	publishing  chan struct{}
 	mu          sync.Mutex
 	cfg         Config
 	state       *State
@@ -75,6 +90,12 @@ func Open(cfg Config) (*Server, error) {
 	if err := ValidateSDKConfig(cfg); err != nil {
 		return nil, err
 	}
+	if cfg.ParseTimeout <= 0 {
+		cfg.ParseTimeout = 30 * time.Second
+	}
+	if cfg.ParseQueueSize <= 0 {
+		cfg.ParseQueueSize = 2
+	}
 	if cfg.MaxSDKBytes == 0 {
 		cfg.MaxSDKBytes = 32 << 20
 	}
@@ -87,8 +108,22 @@ func Open(cfg Config) (*Server, error) {
 	if cfg.MaxEvents == 0 {
 		cfg.MaxEvents = 100000
 	}
-	if cfg.MaxStateBytes == 0 {
-		cfg.MaxStateBytes = 128 << 20
+	if min(cfg.MaxStateBytes, cfg.MaxRawBytes, cfg.MaxEventBytes, cfg.MaxMetadataBytes) < 0 {
+		return nil, errors.New("negative storage limit")
+	}
+	for _, p := range cfg.Projects {
+		if min(p.MaxRawBytes, p.MaxEventBytes) < 0 {
+			return nil, errors.New("negative project storage limit")
+		}
+	}
+	if cfg.MaxRawBytes == 0 {
+		cfg.MaxRawBytes = 256 << 20
+	}
+	if cfg.MaxEventBytes == 0 {
+		cfg.MaxEventBytes = 128 << 20
+	}
+	if cfg.MaxMetadataBytes == 0 {
+		cfg.MaxMetadataBytes = 128 << 20
 	}
 	if cfg.Retention == 0 {
 		cfg.Retention = 7 * 24 * time.Hour
@@ -100,10 +135,35 @@ func Open(cfg Config) (*Server, error) {
 			return nil, err
 		}
 	}
-	state, err := cfg.Store.Load()
+	if cfg.Blobs == nil && cfg.Dir != "" {
+		cfg.Blobs, err = newLocalBlobs(cfg.Dir)
+		if err != nil {
+			cfg.Store.Close()
+			return nil, err
+		}
+		cfg.BlobID = "local"
+	}
+	if cfg.Blobs != nil && cfg.BlobID == "" {
+		cfg.Store.Close()
+		return nil, errors.New("raw backend identity required")
+	}
+	var state *State
+	if store, ok := cfg.Store.(*MySQLStore); ok {
+		state, err = store.LoadRuntime()
+	} else {
+		state, err = cfg.Store.Load()
+	}
 	if err != nil {
 		cfg.Store.Close()
 		return nil, err
+	}
+	for _, kind := range []string{blobRefs, blobPending} {
+		for _, ref := range state.Objects[kind] {
+			if cfg.Blobs == nil || ref["backend"] != cfg.BlobID {
+				cfg.Store.Close()
+				return nil, errors.New("raw storage backend mismatch")
+			}
+		}
 	}
 	if cfg.Source == nil {
 		cfg.Source, err = connectors.NewSource(connectors.SourceConfig{})
@@ -124,31 +184,26 @@ func Open(cfg Config) (*Server, error) {
 		}
 	}
 	ctx, cancel := context.WithCancel(context.Background())
-	s := &Server{cfg: cfg, state: state, store: cfg.Store, ctx: ctx, cancel: cancel, cancels: map[string]context.CancelFunc{}, uploadSlots: make(chan struct{}, 2), pushSlots: make(chan struct{}, 2)}
-	// An exclusive storage lease fences all workers. On restart unfinished work is
-	// terminally interrupted; users may explicitly start a fresh attempt.
-	changed := false
-	for _, kind := range []string{"parseRuns", "turns"} {
-		for _, r := range s.state.bucket(kind) {
-			if r["status"] == "queued" || r["status"] == "running" {
-				r["status"] = "interrupted"
-				if kind == "parseRuns" {
-					r["status"] = "failed"
-				}
-				r["error"] = Record{"code": "PROCESS_INTERRUPTED", "message": "Server stopped before this attempt completed"}
-				changed = true
-			}
+	s := &Server{activeBlobs: map[string]bool{}, cfg: cfg, state: state, store: cfg.Store, ctx: ctx, cancel: cancel, cancels: map[string]context.CancelFunc{}, uploadSlots: make(chan struct{}, 2), pushSlots: make(chan struct{}, 2)}
+	s.recoverParses()
+	// Model calls can have external side effects. Never replay them automatically.
+	for _, r := range s.state.bucket("turns") {
+		if r["status"] == "queued" || r["status"] == "running" {
+			r["status"] = "interrupted"
+			r["error"] = Record{"code": "PROCESS_INTERRUPTED", "message": "Server stopped before this attempt completed"}
 		}
 	}
 	s.recoverPush()
 	s.purgeExpired()
-	if changed || len(state.Objects) > 0 {
+	if len(state.Objects) > 0 {
 		if err = s.store.Save(s.state); err != nil {
 			cancel()
 			cfg.Store.Close()
 			return nil, err
 		}
 	}
+	s.reapBlobs()
+	s.startParseQueue()
 	s.startReaper()
 	s.startPushSweeper()
 	return s, nil
@@ -163,6 +218,9 @@ func (s *Server) Close() error {
 	s.cancel()
 	s.mu.Unlock()
 	s.jobs.Wait()
+	if c, ok := s.cfg.Blobs.(interface{ Close() }); ok {
+		c.Close()
+	}
 	return s.store.Close()
 }
 func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -219,9 +277,18 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	var batch *importBatch
 	var body []byte
 	var err error
-	if r.Body != nil {
+	if r.Method == "POST" && r.URL.Path == Base+"/imports" {
+		var problem *apiError
+		batch, problem = s.readImport(r)
+		if problem != nil {
+			writeError(w, trace, problem)
+			return
+		}
+		defer batch.close()
+	} else if r.Body != nil {
 		body, err = io.ReadAll(io.LimitReader(r.Body, 32<<20+1))
 		if err != nil || len(body) > 32<<20 {
 			writeError(w, trace, fail(413, "BODY_TOO_LARGE", "Request exceeds 32 MiB"))
@@ -240,15 +307,33 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
-	s.mu.Lock()
+	receiptKey := project + "\x00" + principal.Actor + "\x00" + r.Method + "\x00" + r.URL.Path + "\x00" + key
+	if batch != nil {
+		finish, problem := s.stageBlobs(r.Context(), project, batch.files, func() bool { _, ok := s.state.Idempotency[receiptKey]; return ok })
+		if problem != nil {
+			writeError(w, trace, problem)
+			return
+		}
+		defer finish()
+	}
+	if mutation {
+		s.lockWriter()
+	} else {
+		s.mu.Lock()
+	}
 	defer s.mu.Unlock()
 	if s.closed || s.unhealthy != nil {
 		writeError(w, trace, fail(503, "STORE_UNAVAILABLE", "Persistent store is unavailable"))
 		return
 	}
-	receiptKey := project + "\x00" + principal.Actor + "\x00" + r.Method + "\x00" + r.URL.Path + "\x00" + key
-	hash := digest(append([]byte(r.Header.Get("If-Match")+"\x00"), normalizedBody(r.Header.Get("Content-Type"), body)...))
-	q := request{s: s, r: r, project: project, role: role, actor: principal, body: body, trace: trace}
+	var normalized []byte
+	if batch != nil {
+		normalized = batch.normalized
+	} else {
+		normalized = normalizedBody(r.Header.Get("Content-Type"), body)
+	}
+	hash := digest(append([]byte(r.Header.Get("If-Match")+"\x00"), normalized...))
+	q := request{batch: batch, s: s, r: r, project: project, role: role, actor: principal, body: body, trace: trace}
 	if mutation {
 		if prev, ok := s.state.Idempotency[receiptKey]; ok {
 			if prev.Hash != hash {
@@ -265,29 +350,38 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 			return
 		}
 	}
+	if batch != nil && batch.files[0].key == "" {
+		writeError(w, trace, fail(409, "RETRY_REQUIRED", "Receipt changed during retry"))
+		return
+	}
 	before := s.state
 	if mutation {
-		s.state = clone(s.state)
+		before = s.beginChange()
 		s.purgeExpired()
 	}
 	value, status, ae := q.route()
 	if ae != nil {
 		if mutation && !q.staleExternal {
-			s.state = before
+			s.rollbackChange(before)
 		}
 		writeError(w, trace, ae)
 		return
 	}
-	if q.download != nil {
-		w.Header().Set("Content-Type", q.contentType)
-		w.Header().Set("Content-Disposition", fmt.Sprintf("attachment; filename=%q", q.filename))
-		w.WriteHeader(status)
-		_, _ = w.Write(q.download)
+	if q.eventExport != nil {
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		q.sendEventExport(w)
+		return
+	}
+	if q.download != nil || q.open != nil || q.stream != nil {
+		s.mu.Unlock()
+		defer s.mu.Lock()
+		q.sendDownload(w, status)
 		return
 	}
 	operationID := ""
 	if mutation {
-		op := s.state.add("operations", project, Record{"actor": principal.Actor, "key": key, "operation": r.Method + " " + r.URL.Path, "status": "completed", "resourceId": record(value)["id"], "result": value, "expiresAt": time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)})
+		op := s.state.add("operations", project, Record{"actor": principal.Actor, "key": key, "operation": r.Method + " " + r.URL.Path, "status": "completed", "resourceId": record(value)["id"], "result": clone(value), "expiresAt": time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)})
 		operationID = str(op["id"])
 	}
 	response, _ := json.Marshal(Record{"data": q.redact(value), "meta": Record{"traceId": trace, "operationId": operationID}})
@@ -295,14 +389,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		s.epoch++
 		s.state.Idempotency[receiptKey] = Receipt{hash, status, response}
 		s.state.add("audit", project, Record{"actor": principal.Actor, "action": r.Method + " " + r.URL.Path, "traceId": trace, "result": "success"})
-		stateBytes, _ := json.Marshal(s.state)
-		if int64(len(stateBytes)) > s.cfg.MaxStateBytes {
-			s.state = before
+		if s.overCapacity() {
+			s.rollbackChange(before)
 			writeError(w, trace, fail(507, "STORE_CAPACITY", "Cumulative workbench state capacity reached; no changes were committed"))
 			return
 		}
 		if err = s.store.Save(s.state); err != nil {
-			s.state = before
+			s.rollbackChange(before)
 			s.unhealthy = err
 			writeError(w, trace, fail(503, "STORE_UNAVAILABLE", "Commit failed; service stopped accepting operations"))
 			return
@@ -323,6 +416,12 @@ func writeError(w http.ResponseWriter, trace string, e *apiError) {
 func digest(b []byte) string { sum := sha256.Sum256(b); return hex.EncodeToString(sum[:]) }
 
 type request struct {
+	eventExport           *eventFilter
+	open                  openRaw
+	batch                 *importBatch
+	stream                io.Reader
+	length                int
+	checksum              string
 	s                     *Server
 	r                     *http.Request
 	project, role, trace  string
@@ -345,6 +444,9 @@ func (q *request) input() (Record, *apiError) {
 	return r, nil
 }
 func (q *request) get(kind, id string) (Record, *apiError) {
+	if kind == "events" || kind == "raw" {
+		return q.storedObject(kind, id)
+	}
 	r := q.s.state.bucket(kind)[id]
 	if r == nil || r["projectId"] != q.project {
 		return nil, fail(404, "NOT_FOUND", "Object not found in this project")
@@ -427,4 +529,16 @@ func connectorError(err error) *apiError {
 		return fail(413, "CONNECTOR_LIMIT", "Connector resource limit exceeded")
 	}
 	return fail(502, "CONNECTOR_UNAVAILABLE", "Configured connector could not provide validated output")
+}
+
+// lockWriter serializes state changes while the lease connection is loading
+// an unpublished batch. GET requests continue to use the last committed state.
+func (s *Server) lockWriter() {
+	s.mu.Lock()
+	for s.publishing != nil {
+		done := s.publishing
+		s.mu.Unlock()
+		<-done
+		s.mu.Lock()
+	}
 }

@@ -1,10 +1,16 @@
 package workbenchruntime
 
 import (
+	"crypto/sha256"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
+	"fmt"
+	"logan/servergo/internal/config"
+	"logan/servergo/internal/storage"
+	"net/url"
 	"os"
+	"time"
 
 	"gorm.io/driver/mysql"
 	"gorm.io/gorm"
@@ -98,6 +104,9 @@ func Open(addr string) (*workbench.Server, error) {
 	if err != nil {
 		return nil, errors.New("invalid legacy connector configuration")
 	}
+	if err := configureBlobs(&cfg, os.Getenv); err != nil {
+		return nil, err
+	}
 	if dsn := os.Getenv("WORKBENCH_MYSQL_DSN"); dsn != "" {
 		db, e := gorm.Open(mysql.Open(dsn), &gorm.Config{Logger: logger.Discard})
 		if e != nil {
@@ -117,4 +126,30 @@ func Open(addr string) (*workbench.Server, error) {
 		return nil, err
 	}
 	return s, nil
+}
+
+func configureBlobs(cfg *workbench.Config, get func(string) string) error {
+	switch get("WORKBENCH_RAW_STORAGE") {
+	case "", "local":
+		return nil
+	case "oss":
+	default:
+		return errors.New("unknown WORKBENCH_RAW_STORAGE")
+	}
+	c := config.OSS{
+		Endpoint: get("WORKBENCH_OSS_ENDPOINT"), Region: get("WORKBENCH_OSS_REGION"), Bucket: get("WORKBENCH_OSS_BUCKET"),
+		AccessKeyID: get("WORKBENCH_OSS_ACCESS_KEY_ID"), AccessKeySecret: get("WORKBENCH_OSS_ACCESS_KEY_SECRET"),
+		SessionToken: get("WORKBENCH_OSS_SESSION_TOKEN"), Prefix: "workbench/raw/", Timeout: 30 * time.Second,
+	}
+	u, err := url.Parse(c.Endpoint)
+	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" {
+		return errors.New("workbench OSS requires HTTPS endpoint")
+	}
+	store, err := storage.NewOSS(c)
+	if err != nil {
+		return err
+	}
+	cfg.Blobs = store
+	cfg.BlobID = fmt.Sprintf("oss-%x", sha256.Sum256([]byte(c.Region+"\x00"+c.Bucket+"\x00"+c.Prefix)))
+	return nil
 }

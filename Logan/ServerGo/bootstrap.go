@@ -109,7 +109,7 @@ func newApplication(ctx context.Context, c config.Config) (*application, error) 
 			objectStore = maintenance.NewTrackedStore(observedStore, cleanupRepo, scope)
 			tasks = repository.NewTrackedNativeTasks(db, scope)
 			m := c.Maintenance
-			runner, err = maintenance.NewRunner(cleanupRepo, observedStore, maintenance.Config{Scope: scope, Interval: m.Interval, RunTimeout: m.RunTimeout, LeaseTTL: m.LeaseTTL, ObjectLeaseTTL: m.ObjectLeaseTTL, Retention: m.Retention, OrphanAge: m.OrphanAge, RetryDelay: m.RetryDelay, Batch: m.Batch, OnError: func(error) { slog.Warn("maintenance cycle failed") }, Observe: func(op, result string) {
+			runner, err = maintenance.NewRunner(cleanupRepo, observedStore, maintenance.Config{Scope: scope, Interval: m.Interval, RunTimeout: m.RunTimeout, LeaseTTL: m.LeaseTTL, ObjectLeaseTTL: m.ObjectLeaseTTL, Retention: m.Retention, DetailRetention: m.DetailRetention, OrphanAge: m.OrphanAge, RetryDelay: m.RetryDelay, Batch: m.Batch, OnError: func(error) { slog.Warn("maintenance cycle failed") }, Observe: func(op, result string) {
 				if metrics != nil {
 					metrics.Maintenance(op, result)
 				}
@@ -181,7 +181,6 @@ func newApplication(ctx context.Context, c config.Config) (*application, error) 
 	}
 	conns := &connections{}
 	draining := &atomic.Bool{}
-	h := newServerRuntime(c, handlers, webHandler, conns, draining, metrics, queryHandler)
 	var investigation *workbench.Server
 	if os.Getenv("WORKBENCH_AUTH_FILE") != "" {
 		investigation, err = workbenchruntime.Open(c.Address)
@@ -197,6 +196,9 @@ func newApplication(ctx context.Context, c config.Config) (*application, error) 
 			}
 			return nil, fmt.Errorf("workbench initialization failed: %w", err)
 		}
+	}
+	h := newUnifiedServer(c, handlers, webHandler, conns, draining, metrics, investigation, queryHandler)
+	if investigation != nil {
 		h.Any(workbench.Base+"/*path", adaptor.HertzHandler(investigation))
 		h.GET("/workbench-healthz", adaptor.HertzHandler(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 			r.URL.Path = "/readyz"
@@ -242,6 +244,9 @@ func newServerWithWeb(c config.Config, n *handler.Native, w *handler.Web, querie
 	return newServerRuntime(c, n, w, &connections{}, &atomic.Bool{}, nil, queries...)
 }
 func newServerRuntime(c config.Config, n *handler.Native, w *handler.Web, conns *connections, draining *atomic.Bool, metrics *observability.Registry, queries ...*handler.NativeQueries) *server.Hertz {
+	return newUnifiedServer(c, n, w, conns, draining, metrics, nil, queries...)
+}
+func newUnifiedServer(c config.Config, n *handler.Native, w *handler.Web, conns *connections, draining *atomic.Bool, metrics *observability.Registry, investigation *workbench.Server, queries ...*handler.NativeQueries) *server.Hertz {
 	options := append(serverOptions(c), server.WithTransport(conns.transport))
 	h := server.Default(options...)
 	if metrics != nil {
@@ -273,6 +278,7 @@ func newServerRuntime(c config.Config, n *handler.Native, w *handler.Web, conns 
 		}
 		h.Use(handler.StreamBodyGuard(paths...))
 	}
+	h.Use(projectUploads(c.ContextPath, investigation))
 	h.GET("/livez", func(_ context.Context, ctx *app.RequestContext) { ctx.JSON(200, map[string]string{"status": "alive"}) })
 	// The foundation cannot serve business traffic, even when MySQL is connected.
 	h.GET("/readyz", func(_ context.Context, ctx *app.RequestContext) {

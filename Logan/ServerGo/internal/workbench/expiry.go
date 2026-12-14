@@ -66,6 +66,9 @@ func (s *Server) purgeExpired() {
 			continue
 		}
 		for _, r := range bucket {
+			if kind == "exports" && recordExpired(r) {
+				delete(r, "selection")
+			}
 			if kind == "exports" && r["payload"] != nil {
 				delete(r, "content")
 			}
@@ -109,11 +112,12 @@ func (s *Server) startReaper() {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
-				s.mu.Lock()
+				s.lockWriter()
 				if !s.closed && s.unhealthy == nil {
 					s.persistJob(func() { s.purgeExpired() })
 				}
 				s.mu.Unlock()
+				s.reapBlobs()
 			}
 		}
 	}()

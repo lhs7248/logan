@@ -82,3 +82,22 @@ func TestManualDataDirectory(t *testing.T) {
 		t.Fatal("default profile changed")
 	}
 }
+
+func TestRawBackendConfiguration(t *testing.T) {
+	var cfg workbench.Config
+	env := map[string]string{"WORKBENCH_RAW_STORAGE": "oss", "WORKBENCH_OSS_ENDPOINT": "https://oss-cn-hangzhou.aliyuncs.com", "WORKBENCH_OSS_BUCKET": "test-bucket", "WORKBENCH_OSS_REGION": "cn-hangzhou"}
+	get := func(k string) string { return env[k] }
+	if configureBlobs(&cfg, get) == nil {
+		t.Fatal("missing credentials accepted")
+	}
+	env["WORKBENCH_OSS_ACCESS_KEY_ID"] = "test"
+	env["WORKBENCH_OSS_ACCESS_KEY_SECRET"] = "test"
+	if err := configureBlobs(&cfg, get); err != nil || cfg.Blobs == nil || cfg.BlobID == "" {
+		t.Fatal(err)
+	}
+	cfg.Blobs.(interface{ Close() }).Close()
+	env["WORKBENCH_OSS_ENDPOINT"] = "http://untrusted.invalid"
+	if configureBlobs(&cfg, get) == nil {
+		t.Fatal("non HTTPS accepted")
+	}
+}

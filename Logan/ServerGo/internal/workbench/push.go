@@ -139,19 +139,17 @@ func (s *Server) pushCommit(change func() bool) bool {
 	if s.closed || s.unhealthy != nil {
 		return false
 	}
-	before := s.state
-	s.state = clone(before)
+	before := s.beginChange()
 	if !change() {
-		s.state = before
+		s.rollbackChange(before)
 		return false
 	}
-	raw, _ := json.Marshal(s.state)
-	if int64(len(raw)) > s.cfg.MaxStateBytes {
-		s.state = before
+	if s.overCapacity() {
+		s.rollbackChange(before)
 		return false
 	}
 	if e := s.store.Save(s.state); e != nil {
-		s.state = before
+		s.rollbackChange(before)
 		s.unhealthy = e
 		return false
 	}
@@ -165,7 +163,7 @@ func (s *Server) dispatchPush(aid string) {
 		return
 	}
 	defer func() { <-s.pushSlots }()
-	s.mu.Lock()
+	s.lockWriter()
 	var payload Record
 	ok := s.pushCommit(func() bool {
 		a := s.state.bucket("pushAttempts")[aid]
@@ -186,7 +184,7 @@ func (s *Server) dispatchPush(aid string) {
 		return
 	}
 	status, provider := s.cfg.Push.Dispatch(s.ctx, payload)
-	s.mu.Lock()
+	s.lockWriter()
 	defer s.mu.Unlock()
 	s.pushCommit(func() bool {
 		a := s.state.bucket("pushAttempts")[aid]
@@ -270,7 +268,7 @@ func (s *Server) servePushEvent(w http.ResponseWriter, r *http.Request, trace st
 		reject(422, "PUSH_EVENT_INVALID")
 		return
 	}
-	s.mu.Lock()
+	s.lockWriter()
 	defer s.mu.Unlock()
 	if s.closed || s.unhealthy != nil {
 		reject(503, "STORE_UNAVAILABLE")
@@ -346,7 +344,7 @@ func (s *Server) startPushSweeper() {
 			case <-s.ctx.Done():
 				return
 			case <-ticker.C:
-				s.mu.Lock()
+				s.lockWriter()
 				due := false
 				for _, c := range s.state.bucket("collections") {
 					deadline, e := time.Parse(time.RFC3339Nano, str(c["deadlineAt"]))

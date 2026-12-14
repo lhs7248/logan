@@ -1,30 +1,17 @@
-# loggan
+# Logan 统一工作台
 
-## 使用docker-compose部署
+使用 Docker Compose 2.30.0+，由 Nginx 托管工作台并代理 Go 服务。
+本目录的 docker-compose.yaml 组合 ServerGo/deploy 下的 compose.go.yaml 和
+compose.workbench.yaml，使用同一个 logan-go-candidate 项目。
 
-部署前将LoganSite下的.env.development.example拷贝一份为.env.development
-该文件为配置前端服务依赖的后端服务地址
+先按 ServerGo/deploy/README.md 的统一工作台部署说明准备外部 MySQL 表、
+认证文件和私有目录，导出 LOGAN_GO_ENV_FILE、LOGAN_GO_SECRET_DIR 和
+LOGAN_WORKBENCH_DATA_DIR（均为绝对路径）。脚本不会创建数据库或执行迁移，
+也不会停止旧 Java 项目或迁移旧数据。
 
-部署使用命令
+在 Logan 目录执行以下命令进行配置检查并启动候选环境。
 
- ```sh
- docker-compose up -d
- ```
+    bash deploy.sh
 
-### 后端服务
-
-本地访问地址:<http://localhost:8008/logan-web>
-
-### 前端服务
-
-本地访问地址:<http://localhost:3000/#/web-list>
-
-### phpMyAdmin
-
-本地访问,<http://localhost:10050/index.php>,有一定延迟,无法连接数据库,稍等后重试
-
-## 参考
-
-- maven构建应用镜像 <https://developer.aliyun.com/article/65274>
-- awesome-compose,样例配置<https://github.com/docker/awesome-compose>
-- csdn <http://t.csdn.cn/vpeoh>
+默认访问 http://127.0.0.1:8092/workbench/ 。可用 LOGAN_GATEWAY_PORT 修改端口。
+仅检查配置时执行 docker compose -f docker-compose.yaml config --quiet。

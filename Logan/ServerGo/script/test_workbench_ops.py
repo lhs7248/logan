@@ -1,5 +1,6 @@
 import importlib.util
 import json
+import hashlib
 import pathlib
 import tempfile
 import unittest
@@ -13,6 +14,19 @@ class Operations(unittest.TestCase):
  def backup(self): ops.backup(self.data,self.auth,self.out,[])
  def test_roundtrip_private(self):
   key=self.root/'keys.env';key.write_text('SYNTHETIC_SECRET');ops.backup(self.data,self.auth,self.out,[key]);dest=self.root/'restored';ops.restore(self.out,dest);self.assertEqual((dest/'data/state.json').read_bytes(),(self.data/'state.json').read_bytes());self.assertEqual((dest/'config/keys.env').read_bytes(),key.read_bytes());self.assertEqual(dest.stat().st_mode&0o777,0o700);self.assertEqual((dest/'auth.json').stat().st_mode&0o777,0o600)
+ def test_raw_backup_integrity(self):
+  key='raw-'+'a'*32
+  obj=self.data/'raw-objects'/key
+  obj.parent.mkdir()
+  obj.write_bytes(b'original')
+  state={'objects':{'assets':{'a':{'rawHash':hashlib.sha256(b'original').hexdigest()}},'rawObjects':{'a':{'key':key,'size':8,'backend':'local'}}},'idempotency':{}}
+  (self.data/'state.json').write_text(json.dumps(state))
+  self.backup()
+  ops.restore(self.out,self.root/'restored')
+  self.assertEqual((self.root/'restored'/'data').stat().st_mode&0o777,0o700)
+  self.assertEqual((self.root/'restored'/'data'/'raw-objects'/key).read_bytes(),b'original')
+  (self.out/'data'/'raw-objects'/key).unlink()
+  with self.assertRaises(ValueError):ops.verify(self.out)
  def test_locked(self):
   with (self.data/'.lock').open('a') as lock:
    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)

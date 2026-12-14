@@ -18,28 +18,13 @@ For persistent local startup and the actual Android device workflow, see the [lo
 
 [Interactive prototype and tests](prototypes/logan-investigation/README.md) · [Product design and development specification](docs/product/2026-10-21-logan-workbench/README.md)
 
-The workbench is a local simulation covering log import, parsing, source evidence, collection tracking, AI investigation, verification and ticket updates. It does not connect to real push channels, models or ticket systems. Run `node server.js` from `prototypes/logan-investigation` to preview it locally; run `node --test *.test.js` in that directory to check its state and interaction models.
+The prototype is a local simulation covering log import, parsing, source evidence, collection tracking, AI investigation, verification and ticket updates. It does not connect to real push channels, models or ticket systems. Run `node server.js` from `prototypes/logan-investigation` to preview it locally; run `node --test *.test.js` in that directory to check its state and interaction models.
 
-# Overview
-Logan is a log platform with ability to collect、store、upload and analyze front-end logs. We provide five components, including [iOS SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/iOS), [Android SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Example/Logan-Android), [Web SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/WebSDK), analysis services [Server SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/Server) and [LoganSite](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/LoganSite). In addition, we also provide a Flutter plugin [Flutter Plugin](https://github.com/Meituan-Dianping/Logan/tree/master/Flutter).
+## Logan 1.0 architecture
 
-# Architecture
-![Logan](https://mss-shon.sankuai.com/v1/mss_7d6cd84b52d543248bbb734abd392e9a/logan-open-source/logan_arch.png)
+The [architecture guide](docs/architecture.md) covers the system, Go modules, storage, ingestion, frontend, deployment and P0 acceptance criteria. Logan 1.0 targets one Web workbench and one Go process containing the API, business logic and workers. MySQL holds structured data and Web uploads. OSS stores native log files.
 
-## Overivew of LoganSite
-
-**Search Logs**
-
-![Logan](./img/logan_list_filter.gif)
-
-
-**Log Detail**
-
-![Logan](./img/logan_detail.gif)
-
-[How to use demo](https://github.com/Meituan-Dianping/Logan/wiki/How-to-use-demo)
-
-[Log protocol](https://github.com/Meituan-Dianping/Logan/wiki/Log-protocol)
+The [iOS](Logan/iOS), [Android](Example/Logan-Android/logan) and [Web](Logan/WebSDK) SDKs collect logs. See also the [Flutter plugin](Flutter).
 
 # Quick Start
 
@@ -112,69 +97,9 @@ More to see:
 [Web SDK](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/WebSDK)
 
 
-## Server
+## Go server and Web workbench
 
-### Server document
-
-[Server](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/Server)
-
-
-## LoganSite
-LoganSite provides a visualized way for developers to scan and search logs uploaded from App and Web.
-
-### Environment
-```
-Node: ^10.15.3
-yarn: ^1.15.2 或 npm ^6.12.0
-```
-
-### Install
-
-First, clone the repository into to local.
-
-Create `.env.development` in the directory of LoganSite,and set `API_BASE_URL` like below:
-```bash
-API_BASE_URL=http://location/to/your/server:port
-```
-Then execute the following command：
-```
-$ cd $LOGAN_SITE
-$ npm install
-$ npm run start
-```
-or
-```
-$ cd $LOGAN_SITE
-$ yarn
-$ yarn start
-```
-
-#### Build
-
-First, clone the repository into to local.
-
-Replace the fourth line in LoganSite/src/common/api.js with follow:
-```javascript
-const BASE_URL = "http://location/to/your/server:port"
-```
-Then execute the following command：
-```
-$ cd $LOGAN_SITE
-$ npm install
-$ npm run build
-```
-or
-```
-$ cd $LOGAN_SITE
-$ yarn
-$ yarn build
-```
-
-### LoganSite document
-
-More to see: 
-[LoganSite](https://github.com/Meituan-Dianping/Logan/tree/master/Logan/LoganSite)
-
+Follow the [Go setup guide](Logan/ServerGo/README.md) and [unified deployment guide](Logan/ServerGo/deploy/README.md). Nginx serves the workbench at `/workbench/` and proxies API requests to Go. The [Java server](Logan/Server) provides the compatibility reference.
 
 # Best Practices
 

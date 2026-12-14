@@ -45,9 +45,9 @@ mysql --login-path=LOGIN_PATH DATABASE_NAME -e "SHOW FULL COLUMNS FROM web_detai
 
 构建 `go build -tags stdjson -o logan-server .`，按日志服务原有配置启用 MySQL 和 Web/Native 模块。设置 `WORKBENCH_AUTH_FILE` 后，同一监听端口同时承载日志 API 和 `/logan-web/api/workbench/v1/`，工作台使用独立的初始化模块和调查数据存储。前端仍独立构建，`workbench-ui -api` 指向统一服务的地址。未设置授权文件时保留原日志服务启动行为。
 
-工作台 MySQL 存储需要先执行 `sql/workbench/001_state.sql` 并配置 `WORKBENCH_MYSQL_DSN`、`WORKBENCH_NAMESPACE`。当前适配器仍使用整体状态存储，且与 `manual-v1` 文件存储模式互斥。工作台就绪检查为 `/workbench-healthz`；原日志服务 `/readyz` 的发布门槛保持不变。
+工作台 MySQL 新库需依次执行 `sql/workbench/001_state.sql` 、`sql/workbench/002_records.sql` 和 `sql/workbench/003_event_page.sql` 并配置 `WORKBENCH_MYSQL_DSN`、`WORKBENCH_NAMESPACE`。已有命名空间需要[停写转换并核验](docs/workbench-records.md)。分表存储与 `manual-v1` 文件存储模式互斥。工作台就绪检查为 `/workbench-healthz`；原日志服务 `/readyz` 的发布门槛保持不变。
 
-统一入口下，可将 `WORKBENCH_LEGACY_CONFIG_FILE` 的 BaseURL 指向同一服务的回环地址（包含 `/logan-web`），使用有明确项目、任务、设备、来源的 Mappings。Web SDK 原有上传接口保存的日志，登录工作台后从已授权历史任务入口查询和筛选，详情直接来自日志服务；此查询不创建新的工作台日志资产。当前映射仍按任务配置，尚未实现新上报任务的自动项目归属发现，独立工作台 SDK 接口及手动导入接口继续兼容已有使用方式。
+统一入口下，可将 `WORKBENCH_LEGACY_CONFIG_FILE` 的 BaseURL 指向同一服务的回环地址（包含 `/logan-web`），使用有明确项目、任务、设备、来源的 Mappings。Web SDK 原有上传接口保存的日志，登录工作台后从已授权历史任务入口查询和筛选，详情直接来自日志服务；此查询不创建新的工作台日志资产。常规上传路径可通过[项目上传凭据](docs/sdk-project-uploads.md)将新日志直接归属到工作台。未带凭据的任务仍按授权映射读取。
 
 2026-12-03 本地隔离 MySQL 实测：在同一个 Go 进程启用 Web 日志服务和工作台，真实 Web SDK 加密上报返回 Report succ；重启后通过前端代理读取授权任务、索引及包含中文和 emoji 的完整正文，关键词命中 1 条，不存在的关键词命中 0 条，工作台资产数量保持为 0。工作台健康检查返回 200。Go 全量测试、109 项前端测试、14 项工作台 HTTP 业务检查和授权范围回归通过。浏览器实际完成登录、授权任务读取、筛选、详情、人工导入和解析。Native 两条合成加密日志通过本地 OSS 模拟服务验证上传、解析、工作台查询和签名下载内容，未验证云端签名鉴权。Nginx 双容器实测见[部署说明](deploy/README.md)。
 
@@ -186,6 +186,8 @@ Web链路、迁移、历史密钥兼容和故障保护差异见 [Web实现说明
 移动端查询启用、任务发布、协议兼容边界和验证证据见 [移动端查询说明](docs/native-queries.md)。全部映射迁移完成后readiness仍保持503，等待真实依赖与生产验收。
 
 保留期清理、OSS/临时目录回收、Prometheus 指标和退出流程见 [运维说明](docs/operations.md)。维护需显式执行迁移 002 并开启，默认不执行删除。
+
+单 Go 服务分层保留：候选模板采用原始任务/OSS 30 天、MySQL 解析明细 15 天（`LOGAN_RETENTION=720h`、`LOGAN_DETAIL_RETENTION=360h`）。明细清理不删除原始索引，重新查询同一任务触发既有持久化解析队列；Native 与 Web 原生日志服务适用，工作台独立导入/调查资产不在本清理范围。Web 原始源仍保留在 `web_task.content`，不是 OSS。详见 [保留策略与重解析](docs/operations.md#30-天原始日志--15-天解析明细)。生产维护仍默认关闭。
 
 真实依赖测试与多进程强杀恢复见 [集成验证](docs/integration.md)，压测入口与已测边界见 [容量说明](docs/capacity.md)，最新 [Go并发与一小时实测](docs/capacity-soak.md) 已完成有效时长，但因10次Web上传业务失败及解析重试，稳定性门槛未通过。缺环境明确报告 blocked，不以跳过或仅编译代替通过。
 

@@ -46,7 +46,7 @@ func bounded(s string, allowed ...string) string {
 	return "other"
 }
 func (r *Registry) Maintenance(operation, result string) {
-	r.maintenance.WithLabelValues(bounded(operation, "cycle", "scan", "claim", "delete", "retry", "temp_sweep", "reconcile", "cleanup", "retention"), bounded(result, "success", "error", "skipped", "failed", "scheduled")).Inc()
+	r.maintenance.WithLabelValues(bounded(operation, "cycle", "scan", "claim", "delete", "retry", "temp_sweep", "reconcile", "cleanup", "retention", "detail_retention"), bounded(result, "success", "error", "skipped", "failed", "scheduled")).Inc()
 }
 func (r *Registry) SetMaintenanceSnapshot(pending, deleting, uploading, failed int64) {
 	for k, v := range map[string]int64{"pending": pending, "deleting": deleting, "uploading": uploading, "failed": failed} {

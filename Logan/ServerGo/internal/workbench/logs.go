@@ -4,19 +4,20 @@ import (
 	"bufio"
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime"
-	"mime/multipart"
 	"net/url"
-	"path/filepath"
 	"sort"
 	"strconv"
 	"strings"
 	"time"
-	"unicode/utf8"
+	"unicode"
+
+	"logan/servergo/internal/workbench/connectors"
 )
 
 const demoContent = `{"time":"2026-10-21T10:00:00Z","level":"info","module":"network","content":"Synthetic request started","requestId":"demo-request"}
@@ -25,49 +26,7 @@ const demoContent = `{"time":"2026-10-21T10:00:00Z","level":"info","module":"net
 `
 
 func (q *request) importFiles() (any, int, *apiError) {
-	_, params, err := mime.ParseMediaType(q.r.Header.Get("Content-Type"))
-	if err != nil || params["boundary"] == "" {
-		return nil, 0, fail(400, "MULTIPART_REQUIRED", "Upload metadata and repeated files parts")
-	}
-	mr := multipart.NewReader(bytes.NewReader(q.body), params["boundary"])
-	meta := Record{}
-	type file struct {
-		name string
-		raw  []byte
-	}
-	files := []file{}
-	total := int64(0)
-	for {
-		p, err := mr.NextPart()
-		if err == io.EOF {
-			break
-		}
-		if err != nil {
-			return nil, 0, fail(400, "MULTIPART_INVALID", "Malformed upload")
-		}
-		if p.FormName() == "metadata" {
-			b, _ := io.ReadAll(io.LimitReader(p, 65537))
-			if len(b) > 65536 || json.Unmarshal(b, &meta) != nil {
-				return nil, 0, fail(400, "METADATA_INVALID", "Metadata must be a bounded JSON object")
-			}
-		} else if p.FormName() == "files" {
-			if len(files) >= 10 {
-				return nil, 0, fail(413, "TOO_MANY_FILES", "Maximum 10 files")
-			}
-			b, err := io.ReadAll(io.LimitReader(p, q.s.cfg.MaxFileBytes+1))
-			if err != nil || int64(len(b)) > q.s.cfg.MaxFileBytes {
-				return nil, 0, fail(413, "FILE_TOO_LARGE", "File exceeds configured limit")
-			}
-			total += int64(len(b))
-			if total > q.s.cfg.MaxBatchBytes {
-				return nil, 0, fail(413, "BATCH_TOO_LARGE", "Batch exceeds configured limit")
-			}
-			files = append(files, file{filepath.Base(p.FileName()), b})
-		}
-	}
-	if len(files) == 0 {
-		return nil, 0, fail(422, "FILES_REQUIRED", "Select at least one file")
-	}
+	meta, files := q.batch.meta, q.batch.files
 	if batchID := str(meta["clientBatchId"]); batchID != "" {
 		for _, batch := range q.list("imports") {
 			if batch["actor"] == q.actor.Actor && batch["clientBatchId"] == batchID {
@@ -95,7 +54,7 @@ func (q *request) importFiles() (any, int, *apiError) {
 	}
 	assets := []Record{}
 	for _, f := range files {
-		a, e := q.addAsset(f.name, f.raw, meta)
+		a, e := q.storeUpload(f, meta)
 		if e != nil {
 			return nil, 0, e
 		}
@@ -113,11 +72,14 @@ func (q *request) importFiles() (any, int, *apiError) {
 	return batch, 201, nil
 }
 func (q *request) addAsset(name string, b []byte, meta Record) (Record, *apiError) {
-	if len(bytes.TrimSpace(b)) == 0 {
+	return q.storeUpload(uploadFile{name: name, size: int64(len(b)), hash: digest(b)}, meta)
+}
+func (q *request) storeUpload(f uploadFile, meta Record) (Record, *apiError) {
+	if f.empty {
 		return nil, fail(422, "EMPTY_FILE", "Empty files cannot be imported")
 	}
 	declared := str(meta["declaredFormat"])
-	if detected := detectProtocol(b); detected != "" {
+	if detected := f.protocol; detected != "" {
 		declared = detected
 	}
 	if declared == "native" && !q.s.cfg.Protocols.NativeReady() {
@@ -126,22 +88,20 @@ func (q *request) addAsset(name string, b []byte, meta Record) (Record, *apiErro
 	if declared == "web" && !q.s.cfg.Protocols.WebReady() {
 		return nil, fail(503, "CONNECTOR_UNCONFIGURED", "Web protocol decoder is not configured")
 	}
-	if declared != "native" && declared != "web" && (!utf8.Valid(b) || bytes.IndexByte(b, 0) >= 0 || bytes.HasPrefix(b, []byte("PK\x03\x04")) || bytes.HasPrefix(b, []byte{0x1f, 0x8b})) {
+	if declared != "native" && declared != "web" && f.binary {
 		return nil, fail(422, "PROTOCOL_UNCONFIGURED", "Only UTF-8 JSON, JSONL and text are supported; native/encrypted/compressed protocol adapters are unconfigured")
 	}
-	stored := 0
-	for _, raw := range q.s.state.bucket("raw") {
-		stored += num(raw["size"])
-	}
-	if stored+len(b) > 256<<20 {
-		return nil, fail(507, "STORE_CAPACITY", "Local store capacity is 256 MiB; remove expired content or use a larger deployment")
+	if q.s.rawFull(q.project, f.size) {
+		return nil, fail(507, "STORE_CAPACITY", "Raw storage capacity reached")
 	}
 	origin := str(meta["origin"])
 	if origin == "" {
 		origin = "import"
 	}
-	a := q.s.state.add("assets", q.project, Record{"name": name, "origin": origin, "declaredFormat": declared, "identitySource": "operator_declared", "platform": str(meta["platform"]), "device": str(meta["device"]), "version": str(meta["version"]), "build": str(meta["build"]), "app": str(meta["app"]), "environment": str(meta["environment"]), "rawHash": digest(b), "size": len(b), "expiresAt": time.Now().UTC().Add(q.s.cfg.Retention).Format(time.RFC3339Nano), "issueId": str(meta["issueId"]), "revision": 1})
-	q.s.state.bucket("raw")[str(a["id"])] = Record{"projectId": q.project, "content": base64.StdEncoding.EncodeToString(b), "size": len(b)}
+	a := q.s.state.add("assets", q.project, Record{"name": f.name, "origin": origin, "declaredFormat": declared, "identitySource": "operator_declared", "platform": str(meta["platform"]), "device": str(meta["device"]), "version": str(meta["version"]), "build": str(meta["build"]), "app": str(meta["app"]), "environment": str(meta["environment"]), "rawHash": f.hash, "size": int(f.size), "expiresAt": time.Now().UTC().Add(q.s.cfg.Retention).Format(time.RFC3339Nano), "issueId": str(meta["issueId"]), "revision": 1})
+	if f.key != "" {
+		q.s.linkBlob(a, f)
+	}
 	if iid := str(meta["issueId"]); iid != "" {
 		i, _ := q.get("issues", iid)
 		i["assetIds"] = unique(append(stringsOf(i["assetIds"]), str(a["id"])))
@@ -153,8 +113,29 @@ func (q *request) raw(a Record) ([]byte, *apiError) {
 	if q.expired(a) {
 		return nil, fail(410, "SOURCE_EXPIRED", "Original asset expired; upload a new file")
 	}
-	raw := q.s.state.bucket("raw")[str(a["id"])]
-	if raw == nil {
+	if q.s.state.Objects[blobRefs][str(a["id"])] != nil {
+		open, e := q.parseSource(a)
+		if e != nil {
+			return nil, e
+		}
+		ctx, cancel := q.readContext()
+		defer cancel()
+		r, err := open(ctx)
+		if err != nil {
+			return nil, fail(503, "STORE_UNAVAILABLE", "Raw storage unavailable")
+		}
+		defer r.Close()
+		b, err := io.ReadAll(io.LimitReader(r, int64(num(a["size"]))+1))
+		if err != nil || digest(b) != a["rawHash"] {
+			return nil, fail(503, "STORE_CORRUPT", "Original asset could not be read")
+		}
+		return b, nil
+	}
+	raw, problem := q.storedObject("raw", str(a["id"]))
+	if problem != nil && problem.status != 404 {
+		return nil, problem
+	}
+	if raw == nil || q.expired(a) {
 		return nil, fail(410, "SOURCE_EXPIRED", "Original asset is unavailable")
 	}
 	b, err := base64.StdEncoding.DecodeString(str(raw["content"]))
@@ -164,7 +145,7 @@ func (q *request) raw(a Record) ([]byte, *apiError) {
 	return b, nil
 }
 func (q *request) startParse(a, b Record) (any, int, *apiError) {
-	raw, err := q.raw(a)
+	_, err := q.parseSource(a)
 	if err != nil {
 		return nil, 0, err
 	}
@@ -187,30 +168,46 @@ func (q *request) startParse(a, b Record) (any, int, *apiError) {
 	if !contains([]string{"auto", "jsonl", "json", "text", "native", "web"}, format) || !contains([]string{"strict", "skip_invalid_records"}, mode) {
 		return nil, 0, fail(422, "PARSER_INVALID", "Choose supported format and strict or skip_invalid_records mode")
 	}
-	active := 0
+	waiting := 0
 	for _, r := range q.s.state.bucket("parseRuns") {
-		if r["status"] == "queued" || r["status"] == "running" {
-			active++
+		if r["status"] == "queued" {
+			waiting++
 		}
 	}
-	if active >= 2 {
-		return nil, 0, fail(429, "PARSE_CAPACITY", "Two parse jobs are active; retry after one finishes")
+	if waiting >= q.s.cfg.ParseQueueSize {
+		return nil, 0, fail(429, "PARSE_CAPACITY", "Parse queue is full; retry later")
 	}
 	run := q.s.state.add("parseRuns", q.project, Record{"assetId": a["id"], "status": "queued", "format": format, "mode": mode, "parserVersion": "workbench-1", "eventCount": 0, "errorCount": 0, "errors": []Record{}, "expiresAt": a["expiresAt"], "revision": 1})
-	rid := str(run["id"])
-	q.afterCommit = append(q.afterCommit, func() { q.s.launchParse(rid, raw) })
+	q.afterCommit = append(q.afterCommit, q.s.wakeParse)
 	return run, 201, nil
 }
-func (s *Server) persistJob(fn func()) bool {
+func (s *Server) persistJob(fn func()) bool { return s.persistJobForRun("", fn) }
+func (s *Server) persistJobForRun(target string, fn func()) bool {
 	s.epoch++
-	before := clone(s.state)
+	var before *State
+	if s.state.cold == nil {
+		before = clone(s.state)
+	}
 	fn()
-	bytes, _ := json.Marshal(s.state)
-	if int64(len(bytes)) > s.cfg.MaxStateBytes {
-		s.state = before
+	if s.overCapacity() {
+		if stage := s.state.pending; stage != nil && stage.tx != nil {
+			stage.tx.Rollback()
+		}
+		s.rollbackChange(before)
+		if s.unhealthy != nil {
+			return false
+		}
 		for _, kind := range []string{"parseRuns", "turns"} {
 			for _, r := range s.state.bucket(kind) {
+				if target != "" && (kind != "parseRuns" || r["id"] != target) {
+					continue
+				}
 				if r["status"] == "running" || r["status"] == "queued" {
+					if kind == "parseRuns" {
+						clearParseLease(r)
+						r["finishedAt"] = now()
+						r["revision"] = num(r["revision"]) + 1
+					}
 					r["status"] = "failed"
 					r["error"] = Record{"code": "STORE_CAPACITY", "message": "Cumulative state capacity reached; no partial output was published"}
 					if c := s.cancels[str(r["id"])]; c != nil {
@@ -225,122 +222,255 @@ func (s *Server) persistJob(fn func()) bool {
 		return false
 	}
 	if err := s.store.Save(s.state); err != nil {
-		s.state = before
+		s.rollbackChange(before)
 		s.unhealthy = err
 		return false
 	}
 	return true
 }
-func (s *Server) launchParse(rid string, raw []byte) {
-	ctx, cancel := context.WithTimeout(s.ctx, 30*time.Second)
-	s.cancels[rid] = cancel
-	s.jobs.Add(1)
-	go func() {
-		defer s.jobs.Done()
-		defer cancel()
-		s.mu.Lock()
-		r := s.state.bucket("parseRuns")[rid]
-		if r["status"] != "queued" || s.closed {
-			delete(s.cancels, rid)
-			s.mu.Unlock()
-			return
+
+// executeParse enters with the writer lock held and returns unlocked.
+func (s *Server) executeParse(r Record) {
+	rid, project := str(r["id"]), str(r["projectId"])
+	a := s.state.Objects["assets"][str(r["assetId"])]
+	q := request{s: s, project: project}
+	source, problem := q.parseSource(a)
+	if problem != nil || recordExpired(r) || num(r["attempt"]) >= maxParseAttempts {
+		reason := "SOURCE_EXPIRED"
+		if problem != nil {
+			reason = problem.code
+		} else if !recordExpired(r) {
+			reason = "RETRY_EXHAUSTED"
 		}
-		format, mode, project, expiry := str(r["format"]), str(r["mode"]), str(r["projectId"]), r["expiresAt"]
-		if !s.persistJob(func() { r["status"] = "running"; r["startedAt"] = now() }) {
-			delete(s.cancels, rid)
-			s.mu.Unlock()
-			return
-		}
+		s.persistJobForRun(rid, func() { failParse(r, reason) })
 		s.mu.Unlock()
-		var events, diagnostics []Record
-		fatal := ""
-		if format == "native" || format == "web" {
-			decoded, err := s.cfg.Protocols.Decode(ctx, format, raw)
-			if err != nil {
-				events = []Record{}
-				diagnostics = []Record{}
-				fatal = "PROTOCOL_DECODE_FAILED"
-			} else {
-				rows := []Record{}
-				for _, v := range decoded {
-					timestamp := ""
-					if v.LogTime > 0 {
-						t := time.Unix(v.LogTime, 0)
-						if v.LogTime > 100000000000 {
-							t = time.UnixMilli(v.LogTime)
-						}
-						timestamp = t.UTC().Format(time.RFC3339Nano)
-					}
-					rows = append(rows, Record{"content": v.Content, "logType": v.LogType, "type": v.LogType, "time": timestamp, "envelopeTime": v.LogTime, "originalLine": v.Line})
-				}
-				b, _ := json.Marshal(rows)
-				events, diagnostics, fatal = parseRecords(ctx, b, "json", rid, project, s.cfg.MaxEvents)
-			}
-		} else {
-			events, diagnostics, fatal = parseRecords(ctx, raw, format, rid, project, s.cfg.MaxEvents)
+		return
+	}
+	expected := str(a["rawHash"])
+	format, mode, expiry := str(r["format"]), str(r["mode"]), r["expiresAt"]
+	lease := id()
+	deadline := time.Now().Add(s.cfg.ParseTimeout + publishTimeout)
+	if !s.persistJobForRun(rid, func() {
+		delete(r, "retryAt")
+		r["status"] = "running"
+		r["startedAt"] = now()
+		r["attempt"] = num(r["attempt"]) + 1
+		r["leaseId"] = lease
+		r["leaseUntil"] = deadline.UTC().Format(time.RFC3339Nano)
+		r["revision"] = num(r["revision"]) + 1
+	}) {
+		s.mu.Unlock()
+		return
+	}
+	ctx, cancel := context.WithTimeout(s.ctx, s.cfg.ParseTimeout)
+	defer cancel()
+	s.cancels[rid] = cancel
+	cold := s.state.cold != nil
+	s.mu.Unlock()
+	var events []Record
+	var stage *eventStage
+	var err error
+	if cold {
+		stage, err = newEventStage(project, s.cfg.MaxEventBytes)
+		if stage != nil {
+			defer stage.file.Close()
 		}
-		s.mu.Lock()
-		defer s.mu.Unlock()
-		delete(s.cancels, rid)
-		r = s.state.bucket("parseRuns")[rid]
-		if r["status"] != "running" {
+	}
+	result := parseResult{bad: []Record{}}
+	if err != nil {
+		result.fatal = "STAGING_FAILED"
+	} else {
+		input, openErr := source(ctx)
+		if openErr != nil {
+			result.fatal = "SOURCE_READ_FAILED"
+		} else {
+			hash := sha256.New()
+			tracked := &parseInput{read: input.Read}
+			result = parseReader(ctx, io.TeeReader(tracked, hash), format, rid, project, s.cfg.MaxEvents, s.cfg.Protocols, func(ev Record) error {
+				ev["expiresAt"] = expiry
+				if stage != nil {
+					return stage.add(ev)
+				}
+				events = append(events, ev)
+				return nil
+			})
+			input.Close()
+			if tracked.err != nil {
+				result.fatal = "SOURCE_READ_FAILED"
+			}
+			if result.fatal == "" && hex.EncodeToString(hash.Sum(nil)) != expected {
+				result.fatal = "SOURCE_CORRUPT"
+			}
+		}
+	}
+	fatal, diagnostics := result.fatal, result.bad
+	s.lockWriter()
+	defer s.mu.Unlock()
+	delete(s.cancels, rid)
+	r = s.state.bucket("parseRuns")[rid]
+	if s.closed || s.unhealthy != nil || r["status"] != "running" || r["leaseId"] != lease {
+		return
+	}
+	if ctx.Err() != nil {
+		fatal = "PARSE_TIMEOUT"
+	}
+	if fatal == "" && result.count > 0 && (mode != "strict" || result.errors == 0) {
+		var size int64
+		if stage != nil {
+			size = stage.size
+		} else {
+			for _, ev := range events {
+				size += eventSize(ev)
+			}
+		}
+		if s.eventsFull(project, size) {
+			fatal = "STORE_CAPACITY"
+		}
+	}
+	if stage != nil && fatal == "" && result.count > 0 && (mode != "strict" || result.errors == 0) && !recordExpired(r) {
+		publishBy := time.Now().Add(publishTimeout)
+		if deadline.Before(publishBy) {
+			publishBy = deadline
+		}
+		txCtx, stop := context.WithDeadline(s.ctx, publishBy)
+		defer stop()
+		if err := s.loadStage(txCtx, stage); err != nil {
+			fatal = "STAGING_FAILED"
+		} else {
+			defer stage.tx.Rollback()
+		}
+	}
+	if s.closed || s.unhealthy != nil || r["status"] != "running" || r["leaseId"] != lease {
+		return
+	}
+	if !time.Now().Before(deadline) {
+		fatal = "PARSE_TIMEOUT"
+	}
+	expired := recordExpired(r) || recordExpired(s.state.Objects["assets"][str(r["assetId"])])
+	if expired || fatal != "" {
+		if stage != nil && stage.tx != nil {
+			stage.tx.Rollback()
+		}
+	}
+	s.persistJobForRun(rid, func() {
+		clearParseLease(r)
+		if expired {
+			failParse(r, "SOURCE_EXPIRED")
 			return
 		}
-		s.persistJob(func() {
-			status := "succeeded"
-			if ctx.Err() != nil {
-				status = "canceled"
-				r["error"] = Record{"code": "PARSE_CANCELED", "message": "Parse canceled or timed out"}
-			} else if fatal != "" || (len(diagnostics) > 0 && mode == "strict") || len(events) == 0 {
-				status = "failed"
-				if fatal == "" && len(events) == 0 {
-					fatal = "EMPTY_RECORDS"
-				}
-				r["error"] = Record{"code": "PARSE_FAILED", "message": fatal}
-			} else if len(diagnostics) > 0 {
-				status = "partial"
+		if fatal == "SOURCE_READ_FAILED" || fatal == "STAGING_FAILED" || fatal == "PARSE_TIMEOUT" {
+			r["lastFailure"] = fatal
+			if attempt := num(r["attempt"]); attempt < maxParseAttempts {
+				r["retryAt"] = time.Now().Add(time.Second << (attempt - 1)).UTC().Format(time.RFC3339Nano)
+				r["status"] = "queued"
+				r["revision"] = num(r["revision"]) + 1
+				return
 			}
-			if status == "succeeded" || status == "partial" {
-				for _, ev := range events {
-					ev["expiresAt"] = expiry
-					s.state.bucket("events")[str(ev["id"])] = ev
-				}
-				r["eventCount"] = len(events)
+		}
+		status := "succeeded"
+		if fatal != "" || (result.errors > 0 && mode == "strict") || result.count == 0 {
+			status = "failed"
+			if fatal == "" && result.count == 0 {
+				fatal = "EMPTY_RECORDS"
 			}
-			r["status"] = status
-			r["errorCount"] = len(diagnostics)
-			if len(diagnostics) > 100 {
-				diagnostics = diagnostics[:100]
-				r["errorsTruncated"] = true
+			code := "PARSE_FAILED"
+			if fatal == "STORE_CAPACITY" {
+				code = fatal
 			}
-			r["errors"] = diagnostics
-			r["finishedAt"] = now()
-			r["revision"] = num(r["revision"]) + 1
-			s.state.add("notifications", project, Record{"kind": "parse", "targetId": rid, "message": "Parsing " + status, "read": false, "revision": 1})
-		})
-	}()
+			r["error"] = Record{"code": code, "message": fatal}
+		} else if result.errors > 0 {
+			status = "partial"
+		}
+		if status == "succeeded" || status == "partial" {
+			bucket := s.state.bucket("events")
+			for _, ev := range events {
+				bucket[str(ev["id"])] = ev
+			}
+			s.state.pending = stage
+			r["eventCount"] = result.count
+		}
+		r["status"] = status
+		r["errorCount"] = result.errors
+		if result.errors > 100 {
+			r["errorsTruncated"] = true
+		}
+		r["errors"] = diagnostics
+		r["finishedAt"] = now()
+		r["revision"] = num(r["revision"]) + 1
+		s.state.add("notifications", project, Record{"kind": "parse", "targetId": rid, "message": "Parsing " + status, "read": false, "revision": 1})
+	})
 }
-func parseRecords(ctx context.Context, raw []byte, format, rid, project string, max int) ([]Record, []Record, string) {
-	events := []Record{}
-	bad := []Record{}
-	raw = bytes.TrimPrefix(raw, []byte{0xef, 0xbb, 0xbf})
-	trim := bytes.TrimSpace(raw)
+
+type parseResult struct {
+	count, errors int
+	bad           []Record
+	fatal         string
+}
+
+func (p *parseResult) reject(line int, msg string) {
+	p.errors++
+	if len(p.bad) < 100 {
+		p.bad = append(p.bad, Record{"line": line, "message": msg})
+	}
+}
+func parseReader(ctx context.Context, src io.Reader, format, rid, project string, max int, protocols *connectors.Protocols, emit func(Record) error) parseResult {
+	p := parseResult{bad: []Record{}}
+	fail := func(reason string) parseResult { p.fatal = reason; return p }
+	reader := bufio.NewReader(src)
+	if format != "native" && format != "web" {
+		if prefix, _ := reader.Peek(3); bytes.Equal(prefix, []byte{0xef, 0xbb, 0xbf}) {
+			reader.Discard(3)
+		}
+	}
+	leadingLines := 0
 	if format == "auto" {
-		if len(trim) > 0 && trim[0] == '[' {
-			format = "json"
-		} else if len(trim) > 0 && trim[0] == '{' {
-			format = "jsonl"
-		} else {
-			format = "text"
+		format = "text"
+		// Only the current line needs replay. Blank lines still count for JSONL/text.
+		longLine := false
+		var prefix bytes.Buffer
+		for {
+			r, _, err := reader.ReadRune()
+			if err == io.EOF {
+				break
+			}
+			if err != nil {
+				return fail("SOURCE_READ_FAILED")
+			}
+			if !unicode.IsSpace(r) {
+				reader.UnreadRune()
+				if r == '[' {
+					format = "json"
+				} else if r == '{' {
+					format = "jsonl"
+				}
+				break
+			}
+			if r == '\n' {
+				leadingLines++
+				prefix.Reset()
+				continue
+			}
+			if prefix.Len() < 1<<20 {
+				prefix.WriteRune(r)
+			}
+			if prefix.Len() >= 1<<20 {
+				longLine = true
+			}
+		}
+		if format != "json" {
+			if longLine {
+				return fail("LINE_LIMIT_EXCEEDED")
+			}
+			if leadingLines > max {
+				return fail("EVENT_LIMIT_EXCEEDED")
+			}
+			reader = bufio.NewReader(io.MultiReader(&prefix, reader))
 		}
 	}
 	add := func(line int, value any) {
-		if len(events)+len(bad) >= max {
-			return
-		}
 		m := record(value)
 		if len(m) == 0 {
-			bad = append(bad, Record{"line": line, "message": "Record must be a nonempty object"})
+			p.reject(line, "Record must be a nonempty object")
 			return
 		}
 		content := str(m["content"])
@@ -361,33 +491,77 @@ func parseRecords(ctx context.Context, raw []byte, format, rid, project string, 
 		}
 		ev := Record{"id": rid + "-" + strconv.Itoa(line), "projectId": project, "runId": rid, "line": line, "time": normalized, "rawTime": timestamp, "level": strings.ToLower(str(m["level"])), "module": str(m["module"]), "content": content, "fields": m, "requestId": str(m["requestId"]), "file": str(m["file"]), "sourceLine": num(m["sourceLine"]), "type": m["type"], "logType": m["logType"]}
 		normalizePageDiagnostic(ev)
-		events = append(events, ev)
+
+		if err := emit(ev); err != nil {
+			p.fatal = "STAGING_FAILED"
+			if err == stageFull {
+				p.fatal = "STORE_CAPACITY"
+			}
+			return
+		}
+		p.count++
+	}
+	if format == "native" || format == "web" {
+		err := protocols.StreamReader(ctx, format, reader, func(v connectors.ProtocolEvent) error {
+			if v.Line > max {
+				p.fatal = "EVENT_LIMIT_EXCEEDED"
+				return connectors.ErrLimitExceeded
+			}
+			timestamp := ""
+			if v.LogTime > 0 {
+				t := time.Unix(v.LogTime, 0)
+				if v.LogTime > 100000000000 {
+					t = time.UnixMilli(v.LogTime)
+				}
+				timestamp = t.UTC().Format(time.RFC3339Nano)
+			}
+			add(v.Line, Record{"content": v.Content, "logType": float64(v.LogType), "type": float64(v.LogType), "time": timestamp, "envelopeTime": float64(v.LogTime), "originalLine": float64(v.Line)})
+			if p.fatal != "" {
+				return connectors.ErrUnavailable
+			}
+			return nil
+		})
+		if err != nil && p.fatal == "" {
+			return fail("PROTOCOL_DECODE_FAILED")
+		}
+		return p
 	}
 	if format == "json" {
-		var values []any
-		if json.Unmarshal(raw, &values) != nil {
-			return events, bad, "INVALID_JSON_ARRAY"
+		dec := json.NewDecoder(reader)
+		token, err := dec.Token()
+		if err != nil || token != json.Delim('[') {
+			return fail("INVALID_JSON_ARRAY")
 		}
-		if len(values) > max {
-			return events, bad, "EVENT_LIMIT_EXCEEDED"
-		}
-		for i, v := range values {
+		for line := 1; dec.More(); line++ {
 			if ctx.Err() != nil {
-				return nil, bad, "CANCELED"
+				return fail("CANCELED")
 			}
-			add(i+1, v)
+			if line > max {
+				return fail("EVENT_LIMIT_EXCEEDED")
+			}
+			var v any
+			if dec.Decode(&v) != nil {
+				return fail("INVALID_JSON_ARRAY")
+			}
+			add(line, v)
+			if p.fatal != "" {
+				return p
+			}
+		}
+		if token, err = dec.Token(); err != nil || token != json.Delim(']') || !jsonEnd(dec) {
+			return fail("INVALID_JSON_ARRAY")
 		}
 	} else {
-		scanner := bufio.NewScanner(bytes.NewReader(raw))
+		scanner := bufio.NewScanner(reader)
 		scanner.Buffer(make([]byte, 4096), 1<<20)
-		line := 0
+		line := leadingLines
 		for scanner.Scan() {
 			line++
 			if ctx.Err() != nil {
-				return nil, bad, "CANCELED"
+				return fail("CANCELED")
 			}
 			if line > max {
-				return nil, bad, "EVENT_LIMIT_EXCEEDED"
+				return fail("EVENT_LIMIT_EXCEEDED")
 			}
 			txt := scanner.Text()
 			if strings.TrimSpace(txt) == "" {
@@ -398,21 +572,27 @@ func parseRecords(ctx context.Context, raw []byte, format, rid, project string, 
 			} else {
 				var m map[string]any
 				if err := json.Unmarshal([]byte(txt), &m); err != nil || m == nil {
-					bad = append(bad, Record{"line": line, "message": "Invalid JSON object"})
+					p.reject(line, "Invalid JSON object")
 				} else {
 					add(line, m)
 				}
 			}
+			if p.fatal != "" {
+				return p
+			}
 		}
 		if scanner.Err() != nil {
-			return nil, bad, "LINE_LIMIT_EXCEEDED"
+			if scanner.Err() != bufio.ErrTooLong {
+				return fail("SOURCE_READ_FAILED")
+			}
+			return fail("LINE_LIMIT_EXCEEDED")
 		}
 	}
-	return events, bad, ""
+	return p
 }
-func (q *request) filtered(run Record, values url.Values) ([]Record, string, *apiError) {
+func (q *request) eventFilter(run Record, values url.Values) (eventFilter, *apiError) {
 	if q.expired(run) {
-		return nil, "", fail(410, "SOURCE_EXPIRED", "Parsed events expired")
+		return eventFilter{}, fail(410, "SOURCE_EXPIRED", "Parsed events expired")
 	}
 	normalized := url.Values{}
 	for _, key := range []string{"query", "level", "module", "type", "unknownTime", "start", "end", "pageAttemptId"} {
@@ -426,18 +606,56 @@ func (q *request) filtered(run Record, values url.Values) ([]Record, string, *ap
 	if v := values.Get("start"); v != "" {
 		start, err = time.Parse(time.RFC3339Nano, v)
 		if err != nil {
-			return nil, "", fail(422, "TIME_INVALID", "Start must be ISO timestamp")
+			return eventFilter{}, fail(422, "TIME_INVALID", "Start must be ISO timestamp")
 		}
 	}
 	if v := values.Get("end"); v != "" {
 		end, err = time.Parse(time.RFC3339Nano, v)
 		if err != nil {
-			return nil, "", fail(422, "TIME_INVALID", "End must be ISO timestamp")
+			return eventFilter{}, fail(422, "TIME_INVALID", "End must be ISO timestamp")
 		}
 	}
+	return eventFilter{
+		project: q.project, run: str(run["id"]), values: normalized, hash: filterHash,
+		start: start, end: end, eventCount: num(run["eventCount"]),
+		published: run["status"] == "succeeded" || run["status"] == "partial",
+	}, nil
+}
+
+func (q *request) filtered(run Record, values url.Values) ([]Record, string, *apiError) {
+	f, e := q.eventFilter(run, values)
+	if e != nil {
+		return nil, "", e
+	}
+
+	if m, ok := q.s.store.(*MySQLStore); ok {
+		ctx, cancel := q.readContext()
+		defer cancel()
+		where, args := f.condition(m.namespace)
+		events, err := m.queryEvents(ctx, "SELECT payload FROM wb_event FORCE INDEX (event_page) WHERE "+where+" ORDER BY page_key", args...)
+		if err != nil {
+			return nil, "", fail(503, "STORE_UNAVAILABLE", "Event query unavailable")
+		}
+		if q.expired(run) {
+			return nil, "", fail(410, "SOURCE_EXPIRED", "Parsed events expired")
+		}
+		return events, f.hash, nil
+	}
+	return f.selectEvents(q.s.state.bucket("events")), f.hash, nil
+}
+
+func (f eventFilter) selectEvents(events map[string]Record) []Record {
+	out := f.orderedRefs(events)
+	for i, e := range out {
+		out[i] = clone(e)
+	}
+	return out
+}
+func (f eventFilter) orderedRefs(events map[string]Record) []Record {
+	values, start, end := f.values, f.start, f.end
 	out := []Record{}
-	for _, ev := range q.s.state.bucket("events") {
-		if ev["projectId"] != q.project || ev["runId"] != run["id"] {
+	for _, ev := range events {
+		if ev["projectId"] != f.project || ev["runId"] != f.run {
 			continue
 		}
 		if v := values.Get("pageAttemptId"); v != "" && (str(ev["pageAttemptId"]) != v || str(ev["schema"]) != "xlb.page-diagnostic") {
@@ -465,7 +683,7 @@ func (q *request) filtered(run Record, values url.Values) ([]Record, string, *ap
 		if (!start.IsZero() || !end.IsZero()) && (te != nil || (!start.IsZero() && t.Before(start)) || (!end.IsZero() && t.After(end))) {
 			continue
 		}
-		out = append(out, clone(ev))
+		out = append(out, ev)
 	}
 	sort.Slice(out, func(i, j int) bool {
 		a, b := str(out[i]["time"]), str(out[j]["time"])
@@ -488,12 +706,86 @@ func (q *request) filtered(run Record, values url.Values) ([]Record, string, *ap
 		}
 		return a < b
 	})
-	return out, filterHash, nil
+	return out
+}
+
+// MySQL owns a snapshot. File reads use the shared maps under the server lock.
+func (q *request) readRepository(f eventFilter, read func(context.Context, eventRepository) error) *apiError {
+	ctx, cancel := q.readContext()
+	defer cancel()
+	var err error
+	if repo, ok := q.s.store.(eventRepository); ok {
+		q.s.mu.Unlock()
+		func() {
+			defer q.s.mu.Lock()
+			err = read(ctx, repo)
+		}()
+		if q.s.closed || q.s.unhealthy != nil {
+			return fail(503, "STORE_UNAVAILABLE", "Storage unavailable")
+		}
+		current, problem := q.get("parseRuns", f.run)
+		if problem != nil {
+			return problem
+		}
+		if q.expired(current) {
+			return fail(410, "SOURCE_EXPIRED", "Parsed events expired")
+		}
+	} else {
+		err = read(ctx, memoryEvents{events: q.s.state.bucket("events")})
+	}
+	if err == badCursor {
+		return fail(422, "CURSOR_INVALID", "Cursor does not match this result")
+	}
+	if err != nil {
+		return fail(503, "STORE_UNAVAILABLE", "Event query unavailable")
+	}
+	return nil
+}
+
+func (q *request) eventPage(run Record, values url.Values) (any, int, *apiError) {
+	f, e := q.eventFilter(run, values)
+	if e != nil {
+		return nil, 0, e
+	}
+	limit, _ := strconv.Atoi(values.Get("limit"))
+	if limit <= 0 {
+		limit = 100
+	}
+	limit = min(limit, 1000)
+	var page eventPage
+	e = q.readRepository(f, func(ctx context.Context, repo eventRepository) error {
+		var err error
+		page, err = repo.page(ctx, f, values.Get("cursor"), limit)
+		return err
+	})
+	if e != nil {
+		return nil, 0, e
+	}
+	return Record{"events": page.events, "total": page.total, "nextCursor": page.next, "filterHash": f.hash, "runId": f.run, "truncated": page.next != ""}, 200, nil
 }
 func (q *request) readEvents(run Record, mode string) (any, int, *apiError) {
 	values := q.r.URL.Query()
 	if mode == "page-attempts" {
 		values.Del("pageAttemptId")
+	}
+	if mode == "events" {
+		return q.eventPage(run, values)
+	}
+	if m, ok := q.s.store.(*MySQLStore); ok && (mode == "histogram" || mode == "page-attempts") {
+		f, e := q.eventFilter(run, values)
+		if e != nil {
+			return nil, 0, e
+		}
+		var result Record
+		e = q.readRepository(f, func(ctx context.Context, _ eventRepository) error {
+			var err error
+			result, err = m.statistics(ctx, f, mode == "page-attempts", values.Get("bins") == "24")
+			return err
+		})
+		if e != nil {
+			return nil, 0, e
+		}
+		return result, 200, nil
 	}
 	events, hash, e := q.filtered(run, values)
 	if e != nil {
@@ -540,54 +832,28 @@ func (q *request) readEvents(run Record, mode string) (any, int, *apiError) {
 		}
 		return Record{"buckets": buckets, "unknownTime": unknown, "total": len(events), "filterHash": hash, "runId": run["id"]}, 200, nil
 	}
-	offset := 0
-	if cursor := q.r.URL.Query().Get("cursor"); cursor != "" {
-		pieces := strings.Split(cursor, ":")
-		if len(pieces) != 2 || pieces[0] != hash {
-			return nil, 0, fail(422, "CURSOR_INVALID", "Cursor belongs to a different filter")
-		}
-		var err error
-		offset, err = strconv.Atoi(pieces[1])
-		if err != nil {
-			return nil, 0, fail(422, "CURSOR_INVALID", "Cursor offset is invalid")
-		}
-		if offset < 0 || offset > len(events) {
-			return nil, 0, fail(422, "CURSOR_INVALID", "Cursor is out of range")
-		}
-	}
-	limit, _ := strconv.Atoi(q.r.URL.Query().Get("limit"))
-	if limit <= 0 {
-		limit = 100
-	}
-	if limit > 1000 {
-		limit = 1000
-	}
-	end := offset + limit
-	if end > len(events) {
-		end = len(events)
-	}
-	next := ""
-	if end < len(events) {
-		next = hash + ":" + strconv.Itoa(end)
-	}
-	return Record{"events": events[offset:end], "total": len(events), "nextCursor": next, "filterHash": hash, "runId": run["id"], "truncated": end < len(events)}, 200, nil
+	return nil, 0, fail(404, "NOT_FOUND", "Unknown event view")
 }
 func (q *request) contextEvents(event Record) (any, int, *apiError) {
 	run, err := q.get("parseRuns", str(event["runId"]))
 	if err != nil {
 		return nil, 0, err
 	}
-	events, _, e := q.filtered(run, url.Values{})
+	f, e := q.eventFilter(run, url.Values{})
 	if e != nil {
 		return nil, 0, e
 	}
-	result := []Record{}
-	for _, ev := range events {
-		if n := num(ev["line"]) - num(event["line"]); n >= -5 && n <= 5 {
-			result = append(result, ev)
-		}
+	line, eventID := num(event["line"]), str(event["id"])
+	var result []Record
+	e = q.readRepository(f, func(ctx context.Context, repo eventRepository) error {
+		var err error
+		result, err = repo.near(ctx, f, line)
+		return err
+	})
+	if e != nil {
+		return nil, 0, e
 	}
-	return Record{"events": result, "eventId": event["id"], "radius": 5}, 200, nil
+	return Record{"events": result, "eventId": eventID, "radius": contextRadius}, 200, nil
 }
 func (q *request) related(event Record) (any, int, *apiError) {
 	if q.expired(event) {
@@ -595,7 +861,21 @@ func (q *request) related(event Record) (any, int, *apiError) {
 	}
 	result := []Record{}
 	requestID := str(event["requestId"])
-	if requestID != "" {
+	if m, ok := q.s.store.(*MySQLStore); ok && requestID != "" {
+		ctx, cancel := q.readContext()
+		defer cancel()
+		var err error
+		result, err = m.queryEvents(ctx, `SELECT payload FROM wb_event FORCE INDEX (event_page)
+ WHERE namespace=? AND project_id=? AND run_id=? AND object_key<>?
+ AND CAST(JSON_UNQUOTE(JSON_EXTRACT(CONVERT(payload USING utf8mb4), '$.requestId')) AS BINARY)=?
+ ORDER BY page_key LIMIT 100`, m.namespace, q.project, event["runId"], event["id"], requestID)
+		if err != nil {
+			return nil, 0, fail(503, "STORE_UNAVAILABLE", "Event query unavailable")
+		}
+		if q.expired(event) {
+			return nil, 0, fail(410, "SOURCE_EXPIRED", "Event expired")
+		}
+	} else if requestID != "" {
 		for _, ev := range q.s.state.bucket("events") {
 			if ev["projectId"] == q.project && ev["runId"] == event["runId"] && ev["requestId"] == requestID && ev["id"] != event["id"] {
 				result = append(result, clone(ev))
@@ -619,7 +899,7 @@ func (q *request) export(b Record) (any, int, *apiError) {
 		if e != nil {
 			return nil, 0, e
 		}
-		if _, e = q.raw(asset); e != nil {
+		if _, e = q.parseSource(asset); e != nil {
 			return nil, 0, e
 		}
 		exp := q.s.state.add("exports", q.project, Record{"kind": "raw", "assetId": asset["id"], "expiresAt": asset["expiresAt"], "filename": asset["name"]})
@@ -636,12 +916,7 @@ func (q *request) export(b Record) (any, int, *apiError) {
 		for _, k := range []string{"query", "level", "module", "type", "unknownTime", "start", "end", "pageAttemptId"} {
 			v.Set(k, str(b[k]))
 		}
-		events, hash, e := q.filtered(run, v)
-		if e != nil {
-			return nil, 0, e
-		}
-		out = Record{"events": events, "filterHash": hash, "runId": run["id"], "total": len(events), "truncated": false}
-		expiry = str(run["expiresAt"])
+		return q.createEventExport(run, v)
 	} else if str(b["kind"]) == "investigation" || str(b["kind"]) == "issue" {
 		issue, e := q.get("issues", str(b["issueId"]))
 		if e != nil {
@@ -656,56 +931,4 @@ func (q *request) export(b Record) (any, int, *apiError) {
 	return Record{"id": exp["id"], "expiresAt": expiry}, 201, nil
 }
 
-func detectProtocol(b []byte) string {
-	if len(b) > 0 && b[0] == 1 {
-		return "native"
-	}
-	trim := bytes.TrimSpace(b)
-	var array []map[string]any
-	if json.Unmarshal(trim, &array) == nil {
-		for _, row := range array {
-			if _, ok := row["logArray"]; ok {
-				return "web"
-			}
-			if row["v"] != nil && row["l"] != nil {
-				return "web"
-			}
-		}
-	}
-	var m map[string]any
-	if json.Unmarshal(trim, &m) == nil {
-		if _, present := m["logArray"]; present {
-			return "web"
-		}
-		if m["v"] != nil && m["l"] != nil {
-			return "web"
-		}
-	}
-	scanner := bufio.NewScanner(bytes.NewReader(trim))
-	scanner.Buffer(make([]byte, 4096), 1<<20)
-	for scanner.Scan() {
-		line := bytes.TrimSpace(scanner.Bytes())
-		segment := strings.SplitN(string(line), ",", 2)[0]
-		if decoded, err := url.QueryUnescape(segment); err == nil {
-			var row map[string]any
-			if json.Unmarshal([]byte(decoded), &row) == nil && row["v"] != nil && row["l"] != nil {
-				return "web"
-			}
-		}
-		var candidate map[string]any
-		if json.Unmarshal(line, &candidate) == nil {
-			if _, ok := candidate["logArray"]; ok {
-				return "web"
-			}
-			if candidate["v"] != nil && candidate["l"] != nil {
-				return "web"
-			}
-		}
-	}
-	first := strings.SplitN(string(trim), ",", 2)[0]
-	decoded, err := url.QueryUnescape(first)
-	if err == nil && json.Unmarshal([]byte(decoded), &m) == nil && m["v"] != nil && m["l"] != nil {
-		return "web"
-	}
-	return ""
-}
+func jsonEnd(dec *json.Decoder) bool { _, err := dec.Token(); return err == io.EOF }

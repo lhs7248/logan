@@ -14,6 +14,7 @@ type Config struct {
 	Scope                                                                            string
 	Interval, RunTimeout, LeaseTTL, ObjectLeaseTTL, Retention, OrphanAge, RetryDelay time.Duration
 	Batch                                                                            int
+	DetailRetention                                                                  time.Duration
 	// OnError receives only generic, sanitized operational failures.
 	OnError func(error)
 	Observe func(op, result string)
@@ -56,6 +57,9 @@ func NewRunner(repo Repository, store storage.Store, cfg Config) (*Runner, error
 	}
 	if cfg.Interval < 0 || cfg.RunTimeout < 0 || cfg.LeaseTTL < 3*time.Millisecond || cfg.LeaseTTL > 5*time.Minute || cfg.ObjectLeaseTTL < 2*time.Millisecond || cfg.ObjectLeaseTTL > 5*time.Minute || cfg.Retention < 0 || cfg.OrphanAge < 0 || cfg.RetryDelay < 0 || cfg.Batch < 1 || cfg.Batch > 1000 {
 		return nil, errors.New("invalid maintenance bounds")
+	}
+	if cfg.DetailRetention < 0 || cfg.DetailRetention > cfg.Retention {
+		return nil, errors.New("invalid detail retention")
 	}
 	token := make([]byte, 16)
 	if _, e := rand.Read(token); e != nil {
@@ -143,8 +147,13 @@ func (r *Runner) RunOnce(ctx context.Context) (err error) {
 
 	now := time.Now()
 	stageBudget := max(time.Millisecond, r.cfg.RunTimeout/3)
-	pruneCtx, pruneCancel := context.WithTimeout(cycle, stageBudget)
-	_, e = r.repo.Prune(pruneCtx, lease, now.Add(-r.cfg.Retention).UnixMilli(), r.cfg.Batch, r.cfg.Scope)
+	rawCutoff := now.Add(-r.cfg.Retention).UnixMilli()
+	pruneBudget := stageBudget
+	if r.cfg.DetailRetention > 0 && r.cfg.DetailRetention < r.cfg.Retention {
+		pruneBudget = max(time.Millisecond, stageBudget/2)
+	}
+	pruneCtx, pruneCancel := context.WithTimeout(cycle, pruneBudget)
+	_, e = r.repo.Prune(pruneCtx, lease, rawCutoff, r.cfg.Batch, r.cfg.Scope)
 	pruneCancel()
 	var stageErr error
 	if e != nil {
@@ -152,6 +161,17 @@ func (r *Runner) RunOnce(ctx context.Context) (err error) {
 		stageErr = errors.New("maintenance retention failed")
 	} else {
 		r.observe("retention", "success")
+	}
+	if r.cfg.DetailRetention > 0 && r.cfg.DetailRetention < r.cfg.Retention && cycle.Err() == nil {
+		detailCtx, detailCancel := context.WithTimeout(cycle, pruneBudget)
+		_, detailErr := r.repo.PruneDetails(detailCtx, lease, rawCutoff, now.Add(-r.cfg.DetailRetention).UnixMilli(), r.cfg.Batch, r.cfg.Scope)
+		detailCancel()
+		if detailErr != nil {
+			r.observe("detail_retention", "error")
+			stageErr = errors.Join(stageErr, errors.New("maintenance detail retention failed"))
+		} else {
+			r.observe("detail_retention", "success")
+		}
 	}
 	if e := cycle.Err(); e != nil {
 		return errors.Join(stageErr, e)

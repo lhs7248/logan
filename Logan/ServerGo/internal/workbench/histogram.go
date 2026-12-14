@@ -29,13 +29,7 @@ func (q *request) adaptiveHistogram(run Record, events []Record, hash string) Re
 	if first.IsZero() {
 		return result
 	}
-	width := (last.UnixMilli() - first.UnixMilli() + bins) / bins
-	if width < 1 {
-		width = 1
-	}
-	for i := int64(0); i < bins; i++ {
-		buckets = append(buckets, Record{"time": time.UnixMilli(first.UnixMilli() + i*width).UTC().Format(time.RFC3339Nano), "count": 0, "errors": 0})
-	}
+	buckets, width := histogramBins(first, last)
 	for _, event := range events {
 		at, err := time.Parse(time.RFC3339Nano, str(event["time"]))
 		if err != nil {
@@ -61,4 +55,17 @@ func (q *request) adaptiveHistogram(run Record, events []Record, hash string) Re
 	result["rangeStart"] = first.UTC().Format(time.RFC3339Nano)
 	result["rangeEnd"] = last.UTC().Format(time.RFC3339Nano)
 	return result
+}
+
+func histogramBins(first, last time.Time) ([]Record, int64) {
+	const bins = 24
+	buckets := make([]Record, 0, bins)
+	width := (last.UnixMilli() - first.UnixMilli() + bins) / bins
+	if width < 1 {
+		width = 1
+	}
+	for i := int64(0); i < bins; i++ {
+		buckets = append(buckets, Record{"time": time.UnixMilli(first.UnixMilli() + i*width).UTC().Format(time.RFC3339Nano), "count": 0, "errors": 0})
+	}
+	return buckets, width
 }

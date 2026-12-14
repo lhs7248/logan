@@ -23,7 +23,13 @@ func TestMySQLLeaseAndCompareAndSwap(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	mock.ExpectQuery("SELECT revision, payload FROM workbench_state").WithArgs("test").WillReturnRows(sqlmock.NewRows([]string{"revision", "payload"}).AddRow(3, `{"objects":{},"idempotency":{}}`))
+	mock.ExpectQuery("SELECT EXISTS").WithArgs("test").WillReturnRows(sqlmock.NewRows([]string{"missing"}).AddRow(false))
+	mock.ExpectQuery("SELECT revision, payload, namespace FROM workbench_state").WithArgs("test").WillReturnRows(sqlmock.NewRows([]string{"revision", "payload", "namespace"}).AddRow(3, `logan-records-v2:{}`, "test"))
+	mock.ExpectBegin()
+	for _, table := range tables {
+		mock.ExpectQuery("SELECT kind, object_key, payload FROM " + table).WithArgs("test").WillReturnRows(sqlmock.NewRows([]string{"kind", "object_key", "payload"}))
+	}
+	mock.ExpectCommit()
 	state, err := store.Load()
 	if err != nil {
 		t.Fatal(err)

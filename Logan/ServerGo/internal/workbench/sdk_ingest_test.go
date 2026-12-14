@@ -124,7 +124,7 @@ func TestSDKReplayFailureExpiryAndAtomicCapacity(t *testing.T) {
 	}
 	s.mu.Lock()
 	q := request{s: s, project: "p"}
-	_, _, ae := q.startParse(s.state.bucket("assets")[aid], Record{})
+	queued, _, ae := q.startParse(s.state.bucket("assets")[aid], Record{})
 	if ae != nil {
 		t.Fatal(ae)
 	}
@@ -140,11 +140,16 @@ func TestSDKReplayFailureExpiryAndAtomicCapacity(t *testing.T) {
 		t.Fatal(e)
 	}
 	defer s.Close()
+	// A recovered malformed SDK packet must fail actual decoding, not merely
+	// be marked interrupted by startup.
+	recovered := waitParseStatus(t, s, str(record(queued)["id"]), "failed")
+	if num(recovered["attempt"]) != 1 || record(recovered["error"])["message"] != "PROTOCOL_DECODE_FAILED" {
+		t.Fatal(recovered)
+	}
 	s.mu.Lock()
-	for _, run := range s.state.bucket("parseRuns") {
-		if run["status"] != "failed" {
-			t.Fatalf("unobservable restart %v", run)
-		}
+	if s.state.bucket("parseRuns")[rid]["status"] != "failed" {
+		s.mu.Unlock()
+		t.Fatal("previous terminal run changed")
 	}
 	s.state.bucket("assets")[aid]["expiresAt"] = time.Now().Add(-time.Hour).UTC().Format(time.RFC3339Nano)
 	s.purgeExpired()
