@@ -88,13 +88,15 @@ func TestPanicBalancesInflight(t *testing.T) {
 
 func TestJobStateMetricsBoundedAndReset(t *testing.T) {
 	r := New()
+	r.SetParseQueue(8, 12.5)
+	r.SetJobStates("workbench_parse", 3, 1, 2)
 	r.SetJobStates("native", 5, 4, 3)
 	r.SetJobStates("secret-kind", 1, 2, 3)
 	r.SetJobStates("native", 0, 0, 0)
 	w := httptest.NewRecorder()
 	r.HTTPHandler().ServeHTTP(w, httptest.NewRequest("GET", "/metrics", nil))
 	s := w.Body.String()
-	for _, want := range []string{`logan_processing_jobs{kind="native",state="pending"} 0`, `logan_processing_jobs{kind="native",state="running"} 0`, `logan_processing_jobs{kind="other",state="failed"} 3`} {
+	for _, want := range []string{"logan_workbench_parse_queue_capacity 8", "logan_workbench_parse_oldest_queued_seconds 12.5", `logan_processing_jobs{kind="workbench_parse",state="running"} 1`, `logan_processing_jobs{kind="native",state="pending"} 0`, `logan_processing_jobs{kind="native",state="running"} 0`, `logan_processing_jobs{kind="other",state="failed"} 3`} {
 		if !strings.Contains(s, want) {
 			t.Fatal(s)
 		}

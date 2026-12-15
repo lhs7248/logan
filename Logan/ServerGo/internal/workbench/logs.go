@@ -98,7 +98,7 @@ func (q *request) storeUpload(f uploadFile, meta Record) (Record, *apiError) {
 	if origin == "" {
 		origin = "import"
 	}
-	a := q.s.state.add("assets", q.project, Record{"name": f.name, "origin": origin, "declaredFormat": declared, "identitySource": "operator_declared", "platform": str(meta["platform"]), "device": str(meta["device"]), "version": str(meta["version"]), "build": str(meta["build"]), "app": str(meta["app"]), "environment": str(meta["environment"]), "rawHash": f.hash, "size": int(f.size), "expiresAt": time.Now().UTC().Add(q.s.cfg.Retention).Format(time.RFC3339Nano), "issueId": str(meta["issueId"]), "revision": 1})
+	a := q.s.state.add("assets", q.project, Record{"name": f.name, "origin": origin, "declaredFormat": declared, "identitySource": "operator_declared", "platform": str(meta["platform"]), "device": str(meta["device"]), "version": str(meta["version"]), "build": str(meta["build"]), "app": str(meta["app"]), "environment": str(meta["environment"]), "rawHash": f.hash, "size": int(f.size), "expiresAt": time.Now().UTC().Add(q.s.logRetention(q.project)).Format(time.RFC3339Nano), "issueId": str(meta["issueId"]), "revision": 1})
 	if f.key != "" {
 		q.s.linkBlob(a, f)
 	}
@@ -168,13 +168,22 @@ func (q *request) startParse(a, b Record) (any, int, *apiError) {
 	if !contains([]string{"auto", "jsonl", "json", "text", "native", "web"}, format) || !contains([]string{"strict", "skip_invalid_records"}, mode) {
 		return nil, 0, fail(422, "PARSER_INVALID", "Choose supported format and strict or skip_invalid_records mode")
 	}
-	waiting := 0
+	waiting, local, limit := 0, 0, 0
+	for _, project := range q.s.cfg.Projects {
+		if project.ID == q.project {
+			limit = project.MaxQueuedParses
+			break
+		}
+	}
 	for _, r := range q.s.state.bucket("parseRuns") {
 		if r["status"] == "queued" {
 			waiting++
+			if r["projectId"] == q.project {
+				local++
+			}
 		}
 	}
-	if waiting >= q.s.cfg.ParseQueueSize {
+	if waiting >= q.s.cfg.ParseQueueSize || (limit > 0 && local >= limit) {
 		return nil, 0, fail(429, "PARSE_CAPACITY", "Parse queue is full; retry later")
 	}
 	run := q.s.state.add("parseRuns", q.project, Record{"assetId": a["id"], "status": "queued", "format": format, "mode": mode, "parserVersion": "workbench-1", "eventCount": 0, "errorCount": 0, "errors": []Record{}, "expiresAt": a["expiresAt"], "revision": 1})

@@ -120,9 +120,6 @@ func (f eventFilter) condition(namespace string) (string, []any) {
 	case "exclude":
 		add("page_key < '~'")
 	}
-	if v := f.values.Get("query"); v != "" {
-		add("LOCATE(CAST(? AS BINARY), search_text)>0", strings.ToLower(v))
-	}
 	if v := f.values.Get("level"); v != "" {
 		add("event_level=?", foldLevel(v))
 	}
@@ -135,12 +132,60 @@ func (f eventFilter) condition(namespace string) (string, []any) {
 	if v := f.values.Get("pageAttemptId"); v != "" {
 		add("attempt_id=?", v)
 	}
+	// Check structured predicates before scanning the content blob.
+	if v := f.values.Get("query"); v != "" {
+		add("LOCATE(CAST(? AS BINARY), search_text)>0", strings.ToLower(v))
+	}
 	return where, args
 }
 
 func (m *MySQLStore) page(ctx context.Context, f eventFilter, cursor string, limit int) (eventPage, error) {
 	return m.pageBounded(ctx, f, cursor, limit, 0)
 }
+
+// Only immutable published results share counts. Waiters do not borrow a
+// connection and may cancel independently. Failed loads leave no cache entry.
+func (m *MySQLStore) publishedCount(ctx context.Context, key string, load func() (int, error)) (int, error) {
+	for {
+		m.countMu.Lock()
+		if n, ok := m.counts[key]; ok {
+			m.countMu.Unlock()
+			return n, nil
+		}
+		if done := m.counting[key]; done != nil {
+			m.countMu.Unlock()
+			select {
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			case <-done:
+				continue
+			}
+		}
+		if m.counting == nil {
+			m.counting = make(map[string]chan struct{})
+		}
+		done := make(chan struct{})
+		m.counting[key] = done
+		m.countMu.Unlock()
+		defer func() {
+			m.countMu.Lock()
+			delete(m.counting, key)
+			close(done)
+			m.countMu.Unlock()
+		}()
+		n, err := load()
+		if err == nil {
+			m.countMu.Lock()
+			if m.counts == nil || len(m.counts) >= 256 {
+				m.counts = make(map[string]int)
+			}
+			m.counts[key] = n
+			m.countMu.Unlock()
+		}
+		return n, err
+	}
+}
+
 func (m *MySQLStore) pageBounded(ctx context.Context, f eventFilter, cursor string, limit, budget int) (eventPage, error) {
 	var p eventPage
 	prefix := digest([]byte(m.namespace+"\x00"+f.project+"\x00"+f.hash)) + "."
@@ -158,41 +203,49 @@ func (m *MySQLStore) pageBounded(ctx context.Context, f eventFilter, cursor stri
 	} else if offset, err = legacyOffset(cursor, f.hash); err != nil {
 		return p, err
 	}
-	tx, err := m.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+	where, args := f.condition(m.namespace)
+	const source = " FROM wb_event FORCE INDEX (event_page) WHERE "
+	var tx *sql.Tx
+	begin := func() error {
+		var e error
+		tx, e = m.reader.BeginTx(ctx, &sql.TxOptions{ReadOnly: true, Isolation: sql.LevelRepeatableRead})
+		return e
+	}
+	defer func() {
+		if tx != nil {
+			tx.Rollback()
+		}
+	}()
+	count := func() (int, error) {
+		if e := begin(); e != nil {
+			return 0, e
+		}
+		var n int
+		e := tx.QueryRowContext(ctx, "SELECT COUNT(*)"+source+where, args...).Scan(&n)
+		return n, e
+	}
+	switch {
+	case !f.published:
+		p.total, err = count()
+	case len(f.values) == 0 && f.eventCount > 0:
+		p.total = f.eventCount
+	default:
+		p.total, err = m.publishedCount(ctx, prefix, count)
+	}
 	if err != nil {
 		return p, err
 	}
-	defer tx.Rollback()
-	where, args := f.condition(m.namespace)
-	const source = " FROM wb_event FORCE INDEX (event_page) WHERE "
-	// Published runs never grow. Avoid scanning all earlier matches on each continuation.
-	p.total = -1
-	if f.published {
-		if len(f.values) == 0 && f.eventCount > 0 {
-			p.total = f.eventCount
-		} else {
-			m.countMu.Lock()
-			if n, ok := m.counts[prefix]; ok {
-				p.total = n
-			}
-			m.countMu.Unlock()
-		}
-	}
-	if p.total < 0 {
-		if err = tx.QueryRowContext(ctx, "SELECT COUNT(*)"+source+where, args...).Scan(&p.total); err != nil {
-			return p, err
-		}
-		if f.published {
-			m.countMu.Lock()
-			if m.counts == nil || len(m.counts) >= 256 {
-				m.counts = make(map[string]int)
-			}
-			m.counts[prefix] = p.total
-			m.countMu.Unlock()
-		}
-	}
 	if offset > p.total {
 		return p, badCursor
+	}
+	if p.total == 0 && after == nil {
+		p.events = []Record{}
+		return p, nil
+	}
+	if tx == nil {
+		if err = begin(); err != nil {
+			return p, err
+		}
 	}
 	if after != nil {
 		var valid int

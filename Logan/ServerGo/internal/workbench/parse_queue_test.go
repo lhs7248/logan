@@ -244,3 +244,53 @@ func TestParseTimeoutRecovery(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestProjectQueueAdmission(t *testing.T) {
+	cfg := queueConfig(t, t.TempDir())
+	cfg.Projects[0].MaxQueuedParses = -1
+	if s, err := Open(cfg); err == nil {
+		s.Close()
+		t.Fatal("negative cap accepted")
+	}
+	cfg.Projects[0].MaxQueuedParses = 1
+	cfg.Projects = append(cfg.Projects, Project{ID: "q"})
+	cfg.Tokens[0].Projects["q"] = "reviewer"
+	busy := make(chan struct{}, 2)
+	unblock := make(chan struct{})
+	store := cfg.Blobs
+	cfg.Blobs = queueBlobs{store, func(ctx context.Context, key string) (io.ReadCloser, error) {
+		select {
+		case busy <- struct{}{}:
+		default:
+		}
+		select {
+		case <-unblock:
+			return store.Get(ctx, key)
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}}
+	s, err := Open(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	defer close(unblock)
+	a := upload(t, s, "p", "a.txt", "text")
+	b := upload(t, s, "q", "b.txt", "other")
+	for _, key := range []string{"one", "two"} {
+		enqueueTest(t, s, a, key)
+		select {
+		case <-busy:
+		case <-time.After(3 * time.Second):
+			t.Fatal("worker did not start")
+		}
+	}
+	enqueueTest(t, s, a, "three")
+	if code, _ := req(t, s, "POST", "/assets/"+a+"/parse-runs", "p", "four", "", Record{}); code != 429 {
+		t.Fatal(code)
+	}
+	if code, _ := req(t, s, "POST", "/assets/"+b+"/parse-runs", "q", "five", "", Record{}); code != 201 {
+		t.Fatal(code)
+	}
+}

@@ -90,7 +90,7 @@ func TestEventPageMySQL(t *testing.T) {
 		t.Fatal(err)
 	}
 	q := request{project: "p", s: &Server{state: state, store: m}, r: httptest.NewRequest("GET", "/", nil)}
-	for _, raw := range []string{"", "unknownTime=only", "unknownTime=exclude", "query=中文+🌏+a%25_", "level=Error&module=net&type=7", "module=NET", "pageAttemptId=attempt", "start=2026-01-01T00:00:00.000000001Z&end=2026-01-01T00:00:00.000000001Z"} {
+	for _, raw := range []string{"", "unknownTime=only", "unknownTime=exclude", "query=中文+🌏+a%25_", "level=Error&module=net&type=7", "module=NET", "level=ERROR&module=net&query=中文+🌏+a%25_", "level=ERROR&query=absent", "pageAttemptId=attempt", "start=2026-01-01T00:00:00.000000001Z&end=2026-01-01T00:00:00.000000001Z"} {
 		v, err := url.ParseQuery(raw)
 		if err != nil {
 			t.Fatal(err)
@@ -155,5 +155,38 @@ func TestEventPageMySQL(t *testing.T) {
 	result, status, problem := q.readEvents(run, "events")
 	if status != 200 || problem != nil || len(result.(Record)["events"].([]Record)) != 100 {
 		t.Fatalf("route: %d %v", status, problem)
+	}
+}
+
+func TestSharedPublishedCount(t *testing.T) {
+	m := &MySQLStore{}
+	entered, release := make(chan struct{}), make(chan struct{})
+	result := make(chan error, 1)
+	go func() {
+		_, e := m.publishedCount(t.Context(), "p", func() (int, error) { close(entered); <-release; return 0, nil })
+		result <- e
+	}()
+	<-entered
+	ctx, cancel := context.WithCancel(t.Context())
+	cancel()
+	unexpected := func() (int, error) { t.Error("duplicate scan"); return 1, nil }
+	if _, e := m.publishedCount(ctx, "p", unexpected); e != context.Canceled {
+		t.Error(e)
+	}
+	if n, e := m.publishedCount(t.Context(), "q", func() (int, error) { return 7, nil }); e != nil || n != 7 {
+		t.Error(n, e)
+	}
+	close(release)
+	if e := <-result; e != nil {
+		t.Fatal(e)
+	}
+	if n, e := m.publishedCount(t.Context(), "p", unexpected); e != nil || n != 0 {
+		t.Error(n, e)
+	}
+	if _, e := m.publishedCount(t.Context(), "failed", func() (int, error) { return 0, context.Canceled }); e == nil {
+		t.Error("lost failure")
+	}
+	if n, e := m.publishedCount(t.Context(), "failed", func() (int, error) { return 3, nil }); e != nil || n != 3 {
+		t.Error(n, e)
 	}
 }

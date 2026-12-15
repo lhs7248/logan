@@ -175,27 +175,6 @@ func (m *MySQLStore) prepareCold(ctx context.Context, tx *sql.Tx, s *State) erro
 		}
 		delete(c.raw, id)
 	}
-	refreshSize := false
-	for id, run := range s.Objects["parseRuns"] {
-		if c.scrubbed[id] || !recordExpired(run) {
-			continue
-		}
-		result, err := tx.ExecContext(ctx, `UPDATE wb_event SET search_text='',
-   payload=JSON_SET(CONVERT(payload USING utf8mb4),'$.content',NULL,'$.fields',NULL,'$.availability','expired')
-   WHERE namespace=? AND project_id=? AND run_id=? AND
-   COALESCE(JSON_UNQUOTE(JSON_EXTRACT(CONVERT(payload USING utf8mb4),'$.availability')),'') <> 'expired'`, m.namespace, str(run["projectId"]), id)
-		if err != nil {
-			return err
-		}
-		c.scrubbed[id] = true
-		if n, _ := result.RowsAffected(); n > 0 {
-			refreshSize = true
-		}
-	}
-	if refreshSize {
-		// The transaction already includes any staged rows.
-		return m.refreshEvents(ctx, tx, c)
-	}
 	return nil
 }
 func (m *MySQLStore) refreshEvents(ctx context.Context, tx *sql.Tx, c *coldState) error {

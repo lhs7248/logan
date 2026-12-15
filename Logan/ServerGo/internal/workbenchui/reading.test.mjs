@@ -67,3 +67,35 @@ test('unchanged background refresh revalidates authorization without refetching 
  loadFunction(c,'async function refresh(','\nasync function loadEvents');await c.refresh({background:true});
  assert.equal(loads,0);assert.equal(renders,0);assert.equal(state.events.length,400);assert.deepEqual(calls,['/workspace','/session']);
 });
+
+test('50 pages retain bounded bodies, reuse stats, and restore without replaying the whole cursor chain',async()=>{
+ const state={runId:'r',project:'p',token:'t',issueId:'i',filters:{},pageAttemptId:'',events:[]};
+ let histograms=0,reads=0;
+ const c={state,AbortController,filtersQuery,readable:()=>true,run:()=>({id:'r'}),api:async path=>{
+  const q=new URL('http://local'+path).searchParams;
+  const filterHash=q.get('level')||'all';
+  if(path.includes('/histogram')){histograms++;return {filterHash};}
+  if(path.includes('/page-attempts'))return {attempts:[]};
+  reads++;
+  const start=Number(q.get('cursor')||0);
+  return {events:Array.from({length:200},(_,i)=>({id:'e'+(start+i)})),total:10000,nextCursor:start===9800?'':String(start+200),filterHash};
+ }};
+ loadFunction(c,'async function loadEvents(','\nasync function selectRun');
+ for(let i=0;i<50;i++)await c.loadEvents(i>0);
+ assert.equal(histograms,1);
+ assert.equal(reads,50);
+ assert.equal(state.window.loaded,10000);
+ assert.equal(state.events.length,600);
+ assert.equal(state.window.pages.filter(p=>p.rows).length,3);
+ assert.ok([...state.pageIndex.values()].every(i=>i.pages.every(p=>!p.rows)));
+ state.filters={level:'WARN'};
+ await c.loadEvents();
+ assert.equal(histograms,2);
+ assert.equal(state.window.loaded,200);
+ state.filters={};state.pendingReadingView={loaded:10000,selected:[]};
+ await c.loadEvents();
+ assert.equal(reads,52);
+ assert.equal(state.window.loaded,10000);
+ assert.equal(state.events.at(-1).id,'e9999');
+ assert.equal((await state.window.read(state.window.pages[1]))[0].id,'e200');
+});

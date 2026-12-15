@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
@@ -37,6 +38,16 @@ func (b *importBatch) close() {
 		f.file.Close()
 	}
 }
+
+var errUploadLimit = errors.New("upload exceeds configured limit")
+
+func uploadFailure(err error) *apiError {
+	var pathErr *os.PathError
+	if errors.As(err, &pathErr) || errors.Is(err, io.ErrShortWrite) {
+		return fail(503, "STAGING_FAILED", "Temporary upload storage unavailable")
+	}
+	return fail(400, "UPLOAD_INCOMPLETE", "Could not read complete upload")
+}
 func readUpload(src io.Reader, limit int64) (uploadFile, error) {
 	f, err := os.CreateTemp("", "logan-upload-*")
 	if err != nil {
@@ -51,7 +62,7 @@ func readUpload(src io.Reader, limit int64) (uploadFile, error) {
 	if err != nil || n > limit {
 		f.Close()
 		if err == nil {
-			err = fmt.Errorf("upload exceeds %d bytes", limit)
+			err = errUploadLimit
 		}
 		return uploadFile{}, err
 	}
@@ -192,6 +203,9 @@ func (s *Server) readImport(r *http.Request) (*importBatch, *apiError) {
 				return nil, fail(413, "TOO_MANY_FILES", "Maximum 10 files")
 			}
 			f, err := readUpload(part, s.cfg.MaxFileBytes)
+			if err != nil && !errors.Is(err, errUploadLimit) {
+				return nil, uploadFailure(err)
+			}
 			if err != nil {
 				return nil, fail(413, "FILE_TOO_LARGE", "File exceeds configured limit")
 			}

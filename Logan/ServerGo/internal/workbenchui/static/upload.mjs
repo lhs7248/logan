@@ -45,3 +45,13 @@ export function uploadRequest({body,token,project,key,onProgress=()=>{},signal,x
   xhr.send(body);
  });
 }
+
+export function storageDescription(usage) {
+ const bytes=n=>n>=1048576?Number((n/1048576).toFixed(2))+' MiB':n>=1024?Number((n/1024).toFixed(2))+' KiB':n+' B';
+ const describe=(name,used,max)=>{
+  if(!Number.isFinite(used)||used<0||!Number.isFinite(max)||max<=0) throw new Error('用量数据不完整');
+  const warning=used>=max?'（已达上限）':used>=max*0.8?'（已用至少 80%）':'';
+  return name+' '+bytes(used)+' / '+bytes(max)+warning;
+ };
+ return '项目用量：'+describe('原包',usage.rawBytes,usage.maxRawBytes)+'，'+describe('事件',usage.eventBytes,usage.maxEventBytes)+'。全局容量由各项目共享。';
+}

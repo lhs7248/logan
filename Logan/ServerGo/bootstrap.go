@@ -399,6 +399,11 @@ func (a *application) background(ctx context.Context) {
 	defer sweep.Stop()
 	sample := func() {
 		if a.metrics != nil {
+			if a.workbench != nil {
+				p := a.workbench.ParseQueueSnapshot()
+				a.metrics.SetParseQueue(p.Capacity, p.OldestSeconds)
+				a.metrics.SetJobStates("workbench_parse", p.Pending, p.Running, p.Failed)
+			}
 			if a.jobSnapshot != nil {
 				c, cancel := context.WithTimeout(ctx, 3*time.Second)
 				jobs, e := a.jobSnapshot(c)

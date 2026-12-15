@@ -1,9 +1,10 @@
+import {virtualEvents} from './virtual-events.mjs';
 import {filterIssues,eventSummary,createNavigation,beijingInput,beijingISO,unavailableReason} from './reader-state.mjs';
 import {pageDiagnostic,groupPageAttempts,filterPageAttempt} from './page-diagnostics.mjs';
 import {createCollectionUI} from './collection.mjs';
 import {collectionActive} from './collection-state.mjs';
 import {createDraftAutosaver,pick as pickDraft} from './drafts.mjs';
-import {preflightFiles,uploadRequest} from './upload.mjs';
+import {preflightFiles,uploadRequest,storageDescription} from './upload.mjs';
 import {createAPI,idempotencyKey,supportedFormats,filtersQuery,evidenceDelta,evidenceChanges,readable,active,list} from './api.mjs';
 const $=id=>document.getElementById(id);
 const route=new URLSearchParams(location.hash.slice(1));
@@ -28,11 +29,11 @@ const empty=value=>el('div',{class:'empty'},value);
 const heading=(title,...actions)=>el('div',{class:'section-head'},el('h2',{},title),el('div',{class:'actions'},actions));
 const pre=value=>el('pre',{},typeof value==='string'?value:JSON.stringify(value,null,2));
 function notify(message,error=false){$('notice').className=error?'error':'';$('notice').textContent=message;}
-function clearContent(){state.restoreWindow=0;state.pendingReadingView=null;state.connection={status:'unknown'};state.workspace={};state.events=[];state.pageAttemptId='';state.parseAssetId='';state.filters={};state.eventsReadKey='';state.pageAttempts=[];state.issueQuery='';state.attemptsReadKey='';state.assetQuery='';state.assetStatus='';state.newSDKAssets=0;state.total=0;state.nextCursor='';state.histogram=null;state.eventId='';state.eventsLoading=false;state.issueRuns={};state.eventsRequest=(state.eventsRequest||0)+1;state.eventDetails=null;state.source=null;state.draft=null;state.selected.clear();state.handoffEdits.clear();state.handoffKeys.clear();state.aiDrafts={};state.aiIncludeSource={};for(const saver of draftAutosavers.values())saver.dispose();draftAutosavers.clear();if($('dialog').open)$('dialog').close();}
+function clearContent(){state.readController?.abort();state.window?.stop?.();state.pageIndex=null;state.restoreWindow=0;state.pendingReadingView=null;state.connection={status:'unknown'};state.workspace={};state.window=null;state.events=[];state.pageAttemptId='';state.parseAssetId='';state.filters={};state.eventsReadKey='';state.pageAttempts=[];state.issueQuery='';state.attemptsReadKey='';state.assetQuery='';state.assetStatus='';state.newSDKAssets=0;state.total=0;state.nextCursor='';state.histogram=null;state.eventId='';state.eventsLoading=false;state.issueRuns={};state.eventsRequest=(state.eventsRequest||0)+1;state.eventDetails=null;state.source=null;state.draft=null;state.selected.clear();state.handoffEdits.clear();state.handoffKeys.clear();state.aiDrafts={};state.aiIncludeSource={};for(const saver of draftAutosavers.values())saver.dispose();draftAutosavers.clear();if($('dialog').open)$('dialog').close();}
 async function task(fn){try{await fn();}catch(e){
  if(!e.status&&e instanceof TypeError||e.status>=500){state.connection={...state.connection,status:'error'};}
  if(e.status===401){clearContent();state.session=null;}
- else if(e.status===403||e.status===410){state.source=null;state.eventDetails=null;if($('dialog').open)$('dialog').close();try{await refresh();}catch{clearContent();state.session=null;}}
+ else if(e.status===403||e.status===410){state.readController?.abort();state.window?.stop?.();state.pageIndex=null;state.window=null;state.eventsReadKey='';state.events=[];state.source=null;state.eventDetails=null;if($('dialog').open)$('dialog').close();try{await refresh();}catch{clearContent();state.session=null;}}
  render();notify(`${e.code?e.code+' · ':''}${e.message}${e.traceId?' · 追踪 '+e.traceId:''}`,true);
 }}
 function field(name,title,value='',type='text',options){const input=options?el('select',{name},options.map(o=>el('option',{value:typeof o==='string'?o:o.value,selected:(typeof o==='string'?o:o.value)===String(value)},typeof o==='string'?label(o):o.label))):el(type==='textarea'?'textarea':'input',{name,type:type==='textarea'?undefined:type,value:type==='textarea'?undefined:value},type==='textarea'?value:null);input.setAttribute('aria-label',title);return el('label',{},el('span',{},title),input);}
@@ -54,7 +55,7 @@ async function refresh({background=false}={}){
  const newlyRestricted=all('evidence').some(e=>(e.availability!=='available'||expired(e))&&previousEvidence.get(e.id)==='available');
  if((newlyRestricted||priorSourcePermission&&!session.permissions?.includes('source'))&&$('dialog').open)$('dialog').close();
  for(const draft of all('handoffDrafts').filter(d=>['restricted','expired','unavailable'].includes(d.availability)||expired(d))){const key=project+'/'+draft.issueId;const saver=draftAutosavers.get(key);if(saver?.state().draft?.id===draft.id){state.handoffEdits.delete(draft.issueId);saver.dispose();draftAutosavers.delete(key);}}
- if(readable(run())&&!expired(run())){const key=JSON.stringify([state.project,state.token,state.runId,filtersQuery({...state.filters,pageAttemptId:state.pageAttemptId})]);if(key!==state.eventsReadKey)await loadEvents();}else{state.events=[];state.histogram=null;state.eventDetails=null;if(state.pendingReadingView)state.pendingReadingView.ready=true;}
+ if(readable(run())&&!expired(run())){const key=JSON.stringify([state.project,state.token,state.runId,filtersQuery({...state.filters,pageAttemptId:state.pageAttemptId})]);if(key!==state.eventsReadKey)await loadEvents();}else{state.window=null;state.events=[];state.histogram=null;state.eventDetails=null;if(state.pendingReadingView)state.pendingReadingView.ready=true;}
  const readingScope={issueId:state.issueId,runId:state.runId,eventId:state.eventId,source:state.source};
  let freshSource=state.source;if(state.source?.id){try{freshSource=await api(`/source-fragments/${state.source.id}`);}catch{freshSource=null;}}
  let freshDetails=state.eventDetails;
@@ -65,44 +66,76 @@ async function refresh({background=false}={}){
  if(readingScope.issueId===state.issueId&&readingScope.runId===state.runId&&readingScope.eventId===state.eventId){if(readingScope.source===state.source)state.source=freshSource;state.eventDetails=freshDetails;}state.connection={status:'connected',lastSyncedAt:new Date().toISOString()};if(badge)badge.textContent=connectionText();if(!background||before!==JSON.stringify([state.workspace,state.session,state.eventDetails,state.source]))render({history:background?'replace':'push'});
 }
 async function loadEvents(append=false){
+ state.readController?.abort();
+ const controller=state.readController=globalThis.AbortController?new AbortController():null;
+ const signal=controller?.signal;
  const requestId=state.eventsRequest=(state.eventsRequest||0)+1;
  const token=state.token,project=state.project,issueId=state.issueId,selectedRun=state.runId;
- if(!readable(run())){state.events=[];state.histogram=null;return;}
+ if(!readable(run())){state.window=null;state.events=[];state.histogram=null;return;}
  const query=filtersQuery({...state.filters,pageAttemptId:state.pageAttemptId});
  const key=JSON.stringify([project,token,selectedRun,query]);
  const scopeCurrent=()=>requestId===state.eventsRequest&&token===state.token&&project===state.project&&issueId===state.issueId&&selectedRun===state.runId&&query===filtersQuery({...state.filters,pageAttemptId:state.pageAttemptId});
  if(append&&state.eventsReadKey!==key)append=false;
- const target=append?200:Math.max(200,state.restoreWindow||0,state.eventsReadKey===key?state.events.length:0);
+ const same=state.eventsReadKey===key;
+ const index=state.pageIndex??=new Map();
+ const saved=index.get(key);
+ const restore=state.pendingReadingView?.loaded||0;
+ const prior=append?state.window?.pages:restore?saved?.pages.filter(p=>p.start+p.count<=restore):same?state.window?.pages:null;
+ const pages=prior?[...prior]:[];
  const suffix=query?query+'&':'';
- let cursor=append?state.nextCursor:'',rows=[],result;
- const histogramPromise=api(`/parse-runs/${selectedRun}/histogram?${suffix}bins=24`);
- // Join failures immediately while walking the cursor chain, avoiding orphan rejections.
- const eventsPromise=(async()=>{do{
-  result=await api(`/parse-runs/${selectedRun}/events?${suffix}limit=${Math.min(1000,target-rows.length)}${cursor?'&cursor='+encodeURIComponent(cursor):''}`);
-  if(!scopeCurrent())return null;
-  rows.push(...result.events);cursor=result.nextCursor;
- }while(cursor&&rows.length<target&&target>1000);return result;})();
+ const read=(cursor,signal)=>api(`/parse-runs/${selectedRun}/events?${suffix}limit=200${cursor?'&cursor='+encodeURIComponent(cursor):''}`,{signal});
+ const histogramPromise=append&&same&&state.histogram?Promise.resolve(state.histogram):api(`/parse-runs/${selectedRun}/histogram?${suffix}bins=24`,{signal});
+ const last=pages.at(-1);
+ const cursor=append?state.nextCursor:last?.cursor||'';
+ const eventsPromise=read(cursor,signal);
  const baseQuery=filtersQuery(state.filters),attemptKey=JSON.stringify([project,selectedRun,baseQuery]);
- const attemptsPromise=state.attemptsReadKey===attemptKey?Promise.resolve(null):api(`/parse-runs/${selectedRun}/page-attempts?${baseQuery}`);
- const [page,histogram,attempts]=await Promise.all([eventsPromise,histogramPromise,attemptsPromise]);
+ const attemptsPromise=state.attemptsReadKey===attemptKey?Promise.resolve(null):api(`/parse-runs/${selectedRun}/page-attempts?${baseQuery}`,{signal});
+ let page,histogram,attempts;
+ try{
+  [page,histogram,attempts]=await Promise.all([eventsPromise,histogramPromise,attemptsPromise]);
+ }catch(error){
+  if(!scopeCurrent()||signal?.aborted)return;
+  controller?.abort();
+  throw error;
+ }
  if(!page||!scopeCurrent())return;
  if(page.filterHash!==histogram.filterHash)throw new Error('日志与时间分布范围不一致，请重新筛选');
- const published=append?[...state.events,...rows]:rows;let restoredSelection=null;
- if(state.pendingReadingView){const view=state.pendingReadingView,readableIds=new Set(published.map(e=>e.id));const extra=await Promise.all(view.selected.filter(id=>!readableIds.has(id)).map(async id=>{try{const context=await api(`/events/${encodeURIComponent(id)}/context`);return list(context,'events').some(e=>e.id===id&&e.runId===selectedRun)?id:null;}catch{return null;}}));if(!scopeCurrent()||view!==state.pendingReadingView)return;for(const id of extra)if(id)readableIds.add(id);restoredSelection=new Set(view.selected.filter(id=>readableIds.has(id)));}
- state.events=published;state.total=page.total;state.nextCursor=cursor;state.histogram=histogram;state.eventsReadKey=key;if(attempts){state.pageAttempts=attempts.attempts||[];state.attemptsReadKey=attemptKey;}state.restoreWindow=0;if(restoredSelection)state.selected=restoredSelection;if(state.pendingReadingView)state.pendingReadingView.ready=true;
+ if(!append&&last)pages.pop();
+ const start=pages.length?pages.at(-1).start+pages.at(-1).count:0;
+ const current={start,cursor,count:page.events.length,rows:page.events,layout:{}};
+ if(!append&&last&&last.count===current.count)current.layout=last.layout;
+ pages.push(current);
+ for(let i=0;i<pages.length-3;i++)delete pages[i].rows;
+ const published=pages.slice(-3).flatMap(p=>p.rows||[]);
+ let restoredSelection=null;
+ if(state.pendingReadingView){const view=state.pendingReadingView,readableIds=new Set(published.map(e=>e.id));const extra=await Promise.all(view.selected.filter(id=>!readableIds.has(id)).map(async id=>{try{const context=await api(`/events/${encodeURIComponent(id)}/context`,{signal});return list(context,'events').some(e=>e.id===id&&e.runId===selectedRun)?id:null;}catch{return null;}}));if(!scopeCurrent()||view!==state.pendingReadingView)return;for(const id of extra)if(id)readableIds.add(id);restoredSelection=new Set(view.selected.filter(id=>readableIds.has(id)));}
+ const loaded=start+current.count;
+ state.window?.stop?.();
+ state.window={pages,loaded,scope:same?state.window?.scope||{}:{},read:async(p,signal)=>{
+  const reply=await read(p.cursor,signal);
+  if(reply.filterHash!==page.filterHash||reply.events.length!==p.count)throw new Error('日志范围变化，请重新筛选');
+  return reply.events;
+ }};
+ index.delete(key);
+ index.set(key,{pages:pages.map(({rows,...meta})=>meta)});
+ while(index.size>6)index.delete(index.keys().next().value);
+ state.events=published;state.total=page.total;state.nextCursor=page.nextCursor||'';state.histogram=histogram;state.eventsReadKey=key;if(attempts){state.pageAttempts=attempts.attempts||[];state.attemptsReadKey=attemptKey;}state.restoreWindow=0;if(restoredSelection)state.selected=restoredSelection;if(state.pendingReadingView)state.pendingReadingView.ready=true;
 }
 
-async function selectRun(id){state.restoreWindow=0;state.pendingReadingView=null;const project=state.project,issueId=state.issueId;state.library=false;state.parseAssetId='';state.runId=id;state.pageAttemptId='';state.eventId='';state.selected.clear();state.eventDetails=null;state.source=null;state.events=[];state.histogram=null;state.pageAttempts=[];state.eventsReadKey='';state.attemptsReadKey='';state.eventsLoading=true;render({preserveInputs:false});try{await loadEvents();}finally{if(project===state.project&&issueId===state.issueId&&id===state.runId){state.eventsLoading=false;render();}}}
+async function selectRun(id){state.restoreWindow=0;state.pendingReadingView=null;const project=state.project,issueId=state.issueId;state.library=false;state.parseAssetId='';state.runId=id;state.pageAttemptId='';state.eventId='';state.selected.clear();state.eventDetails=null;state.source=null;state.window=null;state.events=[];state.histogram=null;state.pageAttempts=[];state.eventsReadKey='';state.attemptsReadKey='';state.eventsLoading=true;render({preserveInputs:false});try{await loadEvents();}finally{if(project===state.project&&issueId===state.issueId&&id===state.runId){state.eventsLoading=false;render();}}}
 let renderScope='';
 function inputKey(n){return `${n.form?.dataset.form||''}:${n.name}:${['checkbox','radio'].includes(n.type)?n.value:''}`;}
 function preserveRender(fn,{preserveInputs=true}={}){
  const scope=[state.project,state.issueId,state.page,state.tool].join('/');
  const sameScope=renderScope===scope;renderScope=scope;const root=$('app');
- const scrolls=[...root.querySelectorAll('[data-scroll]')].map(n=>[n.dataset.scroll,n.scrollTop]);
+ const active=document.activeElement?.closest?.('[data-event-id]');
+ const focus=active?{id:active.dataset.eventId,checkbox:document.activeElement.type==='checkbox'}:null;
+ const scrolls=[...root.querySelectorAll('[data-scroll]')].filter(n=>n.dataset.scroll!=='events'||n.firstElementChild?.scope===state.window?.scope).map(n=>[n.dataset.scroll,n.scrollTop]);
  const detailStates=sameScope?[...root.querySelectorAll('details')].map(n=>[n.querySelector('summary')?.textContent,n.open]):[];
  const inputs=sameScope&&preserveInputs?[...root.querySelectorAll('input[name],textarea[name],select[name]')].map(n=>[inputKey(n),n.value,n.checked]):[];
  const focused=document.activeElement?.name?inputKey(document.activeElement):null;
  const selection=focused?[document.activeElement.selectionStart,document.activeElement.selectionEnd]:null;
+ $('logs')?.firstElementChild?.stop?.();
  fn();
  const details=[...root.querySelectorAll('details')];
  for(const [title,open]of detailStates){const index=details.findIndex(n=>n.querySelector('summary')?.textContent===title);if(index>=0){details[index].open=open;details.splice(index,1);}}
@@ -110,10 +143,14 @@ function preserveRender(fn,{preserveInputs=true}={}){
  for(const [key,value,checked]of inputs){const n=nodes.find(n=>inputKey(n)===key);if(n&&n.name!=='project'&&n.type!=='file'){n.value=value;if(n.type==='checkbox')n.checked=checked;}}
  for(const [id,top]of scrolls){const n=[...root.querySelectorAll('[data-scroll]')].find(n=>n.dataset.scroll===id);if(n)n.scrollTop=top;}
  if(state.pendingReadingView?.ready){for(const [id,top]of Object.entries(state.pendingReadingView.scrolls)){const n=[...root.querySelectorAll('[data-scroll]')].find(n=>n.dataset.scroll===id);if(n)n.scrollTop=top;}window.scrollTo(0,state.pendingReadingView.pageScroll);state.pendingReadingView=null;}
+ const virtual=$('logs')?.firstElementChild;
+ if(virtual?.start)virtual.scope=state.window?.scope;
+ virtual?.start?.(focus);
+ if(state.window)state.window.stop=virtual?.stop;
  if(focused){const n=nodes.find(n=>inputKey(n)===focused);n?.focus({preventScroll:true});if(n?.setSelectionRange&&selection[0]!==null)n.setSelectionRange(...selection);}
 }
 function render(options={}){if(state.session)navigation.sync(options.history||'push');if(!state.session){renderLogin();return;}preserveRender(()=>{document.body.classList.add('desk-app');$('app').replaceChildren(...shell());},options);}
-function renderLogin(){const login=form([field('token','访问令牌',state.token,'password'),field('project','项目 ID',state.project)],'连接工作台',async v=>{state.token=v.token.trim();state.project=v.project.trim();if(!state.token||!state.project)throw new Error('请输入访问令牌与项目 ID');const session=await api('/session');state.session=session;state.project=session.projectId||state.project||session.projects?.[0]?.id||'';sessionStorage.setItem('logan-workbench-token',state.token);if(history.state?.loganNavigation?.project===state.project)await navigation.restore(history.state);else await refresh();notify('');if(readable(run())){await loadEvents();if(state.eventId)await openEvent({id:state.eventId});render();}});$('app').replaceChildren(el('main',{class:'login'},el('div',{class:'brand'},'L / LOGAN'),el('h1',{},'从现场日志，到可核对的结论。'),note('使用管理员提供的令牌连接授权项目。令牌仅保存在本次浏览器会话；调查材料保存在服务器。'),login));}
+function renderLogin(){const login=form([field('token','访问令牌',state.token,'password'),field('project','项目 ID',state.project)],'连接工作台',async v=>{state.token=v.token.trim();state.project=v.project.trim();if(!state.token||!state.project)throw new Error('请输入访问令牌与项目 ID');const session=await api('/session');state.session=session;state.project=session.projectId||state.project||session.projects?.[0]?.id||'';sessionStorage.setItem('logan-workbench-token',state.token);if(history.state?.loganNavigation?.project===state.project)await navigation.restore(history.state);else await refresh();notify('');if(readable(run())&&!expired(run())){if(!state.eventsReadKey)await loadEvents();if(state.eventId)await openEvent({id:state.eventId});render();}});$('app').replaceChildren(el('main',{class:'login'},el('div',{class:'brand'},'L / LOGAN'),el('h1',{},'从现场日志，到可核对的结论。'),note('使用管理员提供的令牌连接授权项目。令牌仅保存在本次浏览器会话；调查材料保存在服务器。'),login));}
 function navigatePage(page){navigation.capture();state.page=page;state.issueDetail=false;state.library=false;render();}
 async function openIssue(id){
  if(state.issueId&&state.runId)state.issueRuns[state.issueId]=state.runId;
@@ -186,7 +223,9 @@ function upload(){
  const contextApproval=el('section',{class:'notice',hidden:true},el('strong',{},'核对本批日志与工单的身份差异'),differencesList,note('关联不会覆盖日志原始身份。一次确认适用于本批全部文件；未知字段保持未知。'),field('contextReason','差异关联原因','','textarea'),el('label',{class:'checkbox'},contextConfirmed,'我已核对差异，仍将本批文件关联此工单'));
  const updateContext=v=>{const differences=uploadContextDifferences(v,problem);contextApproval.hidden=!differences.length;differencesList.replaceChildren(...differences.map(d=>el('p',{},`${d.label}：工单 ${d.problem} / 日志 ${d.asset}`)));};
  const cancel=button('取消上传传输',()=>{controller?.abort();});cancel.disabled=true;
- const fields=[button('新建独立上传批次',()=>{state.pendingImportId='';upload();}),note('未知身份请留空。协议文件只在对应解析连接已配置时可选。'),note(importLimitDescription(capabilities().limits)),capabilities().protocols?.web?.configured?note(capabilities().protocols.web.encryptedConfigured?'Web v0 / 加密 v1 解码已配置。':'Web 仅配置 v0 明文封包；加密 v1 尚不可用。'):null,input,field('declaredFormat','原文件协议声明','auto','text',parseFormats()),...uploadMetadataFields(),contextApproval,note('批次号 '+clientBatchId),status,progress,cancel,recovery];
+ const storage=note('正在读取项目存储用量…');
+ request('/storage-usage').then(usage=>{storage.textContent=storageDescription(usage);}).catch(()=>{storage.textContent='项目用量暂不可用，上传和解析时仍会检查容量。';});
+ const fields=[button('新建独立上传批次',()=>{state.pendingImportId='';upload();}),note('未知身份请留空。协议文件只在对应解析连接已配置时可选。'),note(importLimitDescription(capabilities().limits)),storage,capabilities().protocols?.web?.configured?note(capabilities().protocols.web.encryptedConfigured?'Web v0 / 加密 v1 解码已配置。':'Web 仅配置 v0 明文封包；加密 v1 尚不可用。'):null,input,field('declaredFormat','原文件协议声明','auto','text',parseFormats()),...uploadMetadataFields(),contextApproval,note('批次号 '+clientBatchId),status,progress,cancel,recovery];
  const f=form(fields,'检查并上传原文件',async(v,formNode)=>{
   normalizeTimes(v,['begin','end']);updateContext(v);const approval=uploadContextApproval(v,problem,contextConfirmed.checked);delete v.contextConfirmed;delete v.contextReason;
   const files=[...formNode.querySelector('[name=files]').files];
@@ -223,7 +262,7 @@ async function recoverPendingImport(){
  if(!batches.length){modal('上传批次待核对',el('div',{},note('尚未查到已保存结果。断开传输不保证服务端未提交，请保留该批次号继续核对或重试。'),pre(state.pendingImportId),button('沿用批次号重新上传',upload)));return;}
  state.pendingImportId='';await refresh();modal('服务端上传结果',el('div',{},pre(batches.at(-1)),button('继续导入其他文件',upload)));
 }
-function selectPendingAsset(a){state.parseAssetId=a.id;state.runId='';state.pageAttemptId='';state.eventId='';state.events=[];state.selected.clear();state.eventDetails=null;state.source=null;state.histogram=null;state.total=0;state.nextCursor='';state.eventsLoading=false;}
+function selectPendingAsset(a){state.parseAssetId=a.id;state.runId='';state.pageAttemptId='';state.eventId='';state.window=null;state.events=[];state.selected.clear();state.eventDetails=null;state.source=null;state.histogram=null;state.total=0;state.nextCursor='';state.eventsLoading=false;}
 function parseAsset(a){if(!all('parseRuns').some(r=>r.assetId===a.id))selectPendingAsset(a);state.parseAssetId=a.id;state.library=false;state.tool='parse';if(state.page==='collection'||state.page==='issues'&&!state.issueDetail)state.page='reader';render({preserveInputs:false});}
 function parsePanel(a){const history=all('parseRuns').filter(r=>r.assetId===a.id);return el('div',{},toolHeading('FILES & PARSING','文件与解析历史','当前位置：文件处理。原日志、历史解析批次和调查材料保留。'),button('返回日志阅读',()=>{state.tool='evidence';render();},'textbutton'),el('h3',{},a.name),expired(a)?note('原文件已到期，请重新上传后创建新的资产与解析批次。'):form([field('format','格式',a.declaredFormat||'auto','text',parseFormats()),field('mode','记录错误处理','strict','text',[{value:'strict',label:'严格：遇到坏记录整批失败'},{value:'skip_invalid_records',label:'跳过坏记录：保留有效记录'}])],'新建解析批次',async v=>{const project=state.project,token=state.token,issueId=state.issueId,runId=state.runId,parseAssetId=state.parseAssetId;const r=await api(`/assets/${a.id}/parse-runs`,{method:'POST',body:v});if(project!==state.project||token!==state.token||issueId!==state.issueId||runId!==state.runId||parseAssetId!==state.parseAssetId){if(project===state.project&&token===state.token){await refresh();notify('解析批次已在原调查创建，请返回原调查查看；当前阅读未改变。');}return;}$('dialog').close();await refresh();if(project===state.project&&token===state.token&&issueId===state.issueId&&runId===state.runId&&parseAssetId===state.parseAssetId)await selectRun(r.id);else if(project===state.project&&token===state.token)notify('解析批次已在原调查创建，请返回原调查查看；当前阅读未改变。');}),heading('历史批次'),parseComparisonForm(a,history),history.map(r=>el('article',{class:'card'},pill(r.status),note(`${formatTimestamp(r.createdAt)} · 有效 ${r.eventCount||0} / 错误 ${r.errorCount||0}`),el('details',{},el('summary',{},'解析批次身份'),pre({批次标识:r.id,格式:r.format,模式:r.mode})),pre(r.errors||[]),active(r)?button('取消批次',async()=>{await api(`/parse-runs/${r.id}/cancel`,{method:'POST',body:{}});await refresh();parseAsset(a);}):button('查看批次',async()=>{state.library=false;await selectRun(r.id);}))))}
 function parseComparisonForm(a,history){
@@ -244,7 +283,11 @@ function pageDiagnosticsPanel(){
  const current=attempts.find(a=>a.pageAttemptId===state.pageAttemptId),status={succeeded:'已就绪并可交互',failed:'失败',abandoned:'已离开',suspected:'疑似白屏，尚未确认',incomplete:'证据未完整'};
  return el('section',{class:'page-diagnostics','aria-label':'RN 页面尝试诊断'},el('div',{class:'page-diagnostics-head'},el('label',{},'页面尝试 ',el('select',{'aria-label':'筛选页面尝试',onChange:e=>task(async()=>{state.pageAttemptId=e.target.value;state.selected.clear();state.eventDetails=null;state.eventId='';state.source=null;await loadEvents();render({preserveInputs:false});})},el('option',{value:'',selected:!state.pageAttemptId},'全部事件'),!current&&state.pageAttemptId?el('option',{value:state.pageAttemptId,selected:true},state.pageAttemptId+' · 当前筛选未加载'):null,attempts.map(a=>el('option',{value:a.pageAttemptId,selected:a.pageAttemptId===state.pageAttemptId},`${a.pageName} · ${a.pageAttemptId} · ${status[a.status]}${a.slow?' · 慢':''}${a.testInjected?' · 受控故障':''} · 匹配 ${a.matchingEventCount??a.eventCount} 条`)))),current?el('strong',{},status[current.status],current.slow?' · 加载慢':'',current.testInjected?' · 受控故障':''):null),note('尝试状态按服务端完整批次汇总，不受级别、关键词或时间筛选影响。匹配数量、日志、时间分布和导出使用当前筛选范围；缺少就绪证据不代表确认白屏。'),current?el('div',{},current.retryOf?note('重试自 '+current.retryOf):null,current.testInjected?note('受控故障场景：'+current.scenarios.join(' / ')):null,current.durationMs!==null?note('事件报告耗时 '+current.durationMs+' ms'):null,current.gaps.length?note(current.gaps.join('；')):null,el('div',{class:'page-diagnostic-stages'},current.events.map(event=>{const d=pageDiagnostic(event);return el('div',{},el('small',{},d.stage+' · '+d.outcome),button(eventSummary(event)?.title||d.eventName,()=>openEvent(event),'textbutton'),d.testInjected?el('small',{},'受控故障'):null);})),note(current.stagesTruncated?`共 ${current.eventCount} 条，阶段导航展示前后各 24 条；下方可继续翻页阅读全部事件。`:'阶段导航来自完整批次，可能包含筛选外事件；点击查看原文后可保存证据。')):state.pageAttemptId?note('当前基础筛选或已加载范围内没有此尝试的事件，可调整筛选或加载更多。'):null);
 }
-function reader(){return el('section',{class:'desk-reader','data-scroll':'reader','aria-label':'日志阅读区'},run()&&!readable(run())?el('div',{},empty(active(run())?'解析处理中，完成后发布可读事件。':'这份日志尚不可读，原文件与历史记录都已保留。'),button('查看解析与恢复',()=>{state.tool='parse';render();},'primary'),active(run())?button('取消解析',async()=>{await api(`/parse-runs/${run().id}/cancel`,{method:'POST',body:{}});await refresh();}):null):run()?el('div',{},run().errorCount?el('div',{class:'reader-coverage'},`当前批次部分可读 · ${run().errorCount} 条记录未发布`,button('查看处理记录',()=>{state.tool='parse';render();},'textbutton')):null,el('div',{class:'reader-topline'},el('b',{},'事件时间线'),el('span',{},`${state.total} 条事件 · 已选 ${state.selected.size} 条`)),histogram(),filterForm(),pageDiagnosticsPanel(),el('div',{class:'reader-resultline'},el('small',{},state.pageAttemptId?`当前尝试已加载 ${filterPageAttempt(state.events,state.runId,state.pageAttemptId).length} 条 · 此尝试匹配 ${state.total} 条`:`匹配 ${state.total} 条 · 已显示 ${state.events.length} 条`),el('div',{},button('保存全部匹配事件为证据',async()=>{const events=filterPageAttempt(state.events,state.runId,state.pageAttemptId);if(state.total>100)throw new Error('筛选结果超过 100 条，请缩小范围或勾选需要的事件');if(state.pageAttemptId&&state.nextCursor)throw new Error('当前尝试还有未加载范围，请加载更多，或逐条勾选已加载事件');state.selected=new Set(events.map(e=>e.id));await addLogEvidence();},'textbutton'),button('保存所选证据',async()=>{await addLogEvidence();state.tool='evidence';render();},'textbutton'),button('保存所选并打开 AI 排查',async()=>{await addLogEvidence();state.tool='ai';render();document.querySelector('[name=question]')?.focus();},'textbutton'))),el('div',{id:'logs',class:'desk-log-list','data-scroll':'events'},state.eventsLoading?empty('正在读取匹配事件与时间分布…'):filterPageAttempt(state.events,state.runId,state.pageAttemptId).length?filterPageAttempt(state.events,state.runId,state.pageAttemptId).map(eventRow):empty('没有匹配事件。调整页面尝试、关键词、级别、模块或时间范围。'),state.nextCursor?button('加载更多',async()=>{await loadEvents(true);render();}):null),eventDetails()):asset()?el('div',{class:'empty'},el('div',{class:'empty-symbol'},'≋'),el('h3',{},'原文件已保存，等待解析'),el('p',{},asset().name),button('开始解析',()=>{state.tool='parse';render();},'primary')):el('div',{class:'empty'},el('div',{class:'empty-symbol'},'≋'),el('h3',{},'先取得问题现场的日志'),el('p',{},'可以从设备补采，或导入本地文件。已有调查记录不受影响。'),el('div',{class:'toolbar'},button('配置补采',()=>{state.tool='collect';render();},'primary'),button('导入本地日志',upload))));}
+function reader(){return el('section',{class:'desk-reader','data-scroll':'reader','aria-label':'日志阅读区'},run()&&!readable(run())?el('div',{},empty(active(run())?'解析处理中，完成后发布可读事件。':'这份日志尚不可读，原文件与历史记录都已保留。'),button('查看解析与恢复',()=>{state.tool='parse';render();},'primary'),active(run())?button('取消解析',async()=>{await api(`/parse-runs/${run().id}/cancel`,{method:'POST',body:{}});await refresh();}):null):run()?el('div',{},run().errorCount?el('div',{class:'reader-coverage'},`当前批次部分可读 · ${run().errorCount} 条记录未发布`,button('查看处理记录',()=>{state.tool='parse';render();},'textbutton')):null,el('div',{class:'reader-topline'},el('b',{},'事件时间线'),el('span',{},`${state.total} 条事件 · 已选 ${state.selected.size} 条`)),histogram(),filterForm(),pageDiagnosticsPanel(),el('div',{class:'reader-resultline'},el('small',{},state.pageAttemptId?`当前尝试已加载 ${state.window?.loaded??filterPageAttempt(state.events,state.runId,state.pageAttemptId).length} 条 · 此尝试匹配 ${state.total} 条`:`匹配 ${state.total} 条 · 已显示 ${state.window?.loaded??state.events.length} 条`),el('div',{},button('保存全部匹配事件为证据',async()=>{const events=filterPageAttempt(state.events,state.runId,state.pageAttemptId);if(state.total>100)throw new Error('筛选结果超过 100 条，请缩小范围或勾选需要的事件');if(state.pageAttemptId&&state.nextCursor)throw new Error('当前尝试还有未加载范围，请加载更多，或逐条勾选已加载事件');state.selected=new Set(events.map(e=>e.id));await addLogEvidence();},'textbutton'),button('保存所选证据',async()=>{await addLogEvidence();state.tool='evidence';render();},'textbutton'),button('保存所选并打开 AI 排查',async()=>{await addLogEvidence();state.tool='ai';render();document.querySelector('[name=question]')?.focus();},'textbutton'))),el('div',{id:'logs',class:'desk-log-list','data-scroll':'events'},state.eventsLoading?empty('正在读取匹配事件与时间分布…'):state.window?.loaded?virtualEvents({...state.window,row:eventRow,onError:e=>{
+ if(e.status===401||e.status===403||e.status===410){
+  task(()=>{throw e;});
+ }else notify(e.message,true);
+}}):filterPageAttempt(state.events,state.runId,state.pageAttemptId).length?filterPageAttempt(state.events,state.runId,state.pageAttemptId).map(eventRow):empty('没有匹配事件。调整页面尝试、关键词、级别、模块或时间范围。'),state.nextCursor?button('加载更多',async()=>{await loadEvents(true);render();}):null),eventDetails()):asset()?el('div',{class:'empty'},el('div',{class:'empty-symbol'},'≋'),el('h3',{},'原文件已保存，等待解析'),el('p',{},asset().name),button('开始解析',()=>{state.tool='parse';render();},'primary')):el('div',{class:'empty'},el('div',{class:'empty-symbol'},'≋'),el('h3',{},'先取得问题现场的日志'),el('p',{},'可以从设备补采，或导入本地文件。已有调查记录不受影响。'),el('div',{class:'toolbar'},button('配置补采',()=>{state.tool='collect';render();},'primary'),button('导入本地日志',upload))));}
 function filterForm(){const f=form([field('query','日志关键词',state.filters.query||''),field('level','日志级别',state.filters.level||'','text',[{value:'',label:'全部级别'},'TRACE','DEBUG','INFO','WARN','ERROR','FATAL']),field('module','日志模块',state.filters.module||''),el('details',{class:'time-filter'},el('summary',{},'时间与更多筛选'),field('type','日志类型',state.filters.type||''),field('unknownTime','时间身份',state.filters.unknownTime||'','text',[{value:'',label:'全部事件'},{value:'only',label:'仅时间未知'},{value:'exclude',label:'排除时间未知'}]),timeField('start','开始时间',state.filters.start||''),timeField('end','结束时间',state.filters.end||''))],'筛选',async v=>{state.filters=normalizeTimes(v,['start','end']);state.selected.clear();state.eventId='';state.eventDetails=null;state.source=null;await loadEvents();render();});f.className='desk-filters';f.querySelector('[name=query]').setAttribute('placeholder','搜索事件、requestId、错误信息…');f.querySelector('[name=module]').setAttribute('placeholder','全部模块 / 输入模块名');f.append(button('清除',async()=>{state.filters={};state.pageAttemptId='';state.selected.clear();state.eventId='';state.eventDetails=null;state.source=null;await loadEvents();render({preserveInputs:false});}));return f;}
 function histogramBar(count,max){const span=el('span');span.style.height=`${Math.max(5,count/max*100)}%`;return span;}
 function histogram(){const h=state.histogram;if(!h)return el('div',{id:'desk-minimap'});const buckets=h.buckets||[],max=Math.max(1,...buckets.map(b=>b.count));return el('div',{id:'desk-minimap','aria-label':`筛选后时间分布，共 ${h.total} 条，时间未知 ${h.unknownTime||0} 条`},el('div',{class:'desk-bars'},buckets.map(b=>el('button',{type:'button',class:b.errors?'has-errors':'',disabled:!b.count,title:`${formatClock(b.time)} · ${b.count} 条事件 / ${b.errors||0} 条错误`,'aria-label':`定位 ${formatClock(b.time)}，${b.count} 条事件`,onClick:()=>{const event=b.firstEventId?{id:b.firstEventId}:state.events.find(e=>Date.parse(e.time)>=Date.parse(b.time));if(event)task(()=>openEvent(event));else notify('该时间段尚未加载，请继续加载事件。');}},histogramBar(b.count,max)))),el('div',{class:'desk-time-labels'},el('span',{},formatClock(h.rangeStart||buckets[0]?.time)),el('span',{},`点击刻度定位 · 红色为错误 · 时间未知 ${h.unknownTime||0} 条`),el('span',{},formatClock(h.rangeEnd||buckets.at(-1)?.time))));}
@@ -399,14 +442,14 @@ const collectionUI=createCollectionUI({el,button,field,form,heading,note,pill,em
 function collection(){return collectionUI.page();}
 async function demoMaterials(action){const fixtures=await api('/demo-fixtures');modal('演示材料',el('div',{},note('样例仅在明确标记的演示项目中载入，不混入真实调查。'),list(fixtures,'fixtures').map(f=>el('article',{class:'panel'},el('h3',{},f.name||f.id),el('p',{},f.description||''),action!=='load'?button('下载样例',()=>download(`/demo-fixtures/${f.id}/download`,f.name||'demo.jsonl')):null,action!=='download'?button('载入演示项目',async()=>{await api(`/demo-fixtures/${f.id}/load`,{method:'POST',body:{}});$('dialog').close();state.page='reader';await refresh();}):null))));}
 
-function captureReadingView(){return {loaded:state.events.length,selected:[...state.selected],scrolls:Object.fromEntries([...document.querySelectorAll('[data-scroll]')].map(n=>[n.dataset.scroll,n.scrollTop])),pageScroll:window.scrollY,library:state.library};}
+function captureReadingView(){return {loaded:state.window?.loaded??state.events.length,selected:[...state.selected],scrolls:Object.fromEntries([...document.querySelectorAll('[data-scroll]')].map(n=>[n.dataset.scroll,n.scrollTop])),pageScroll:window.scrollY,library:state.library};}
 let navigationEpoch=0;
 const navigation=createNavigation({history,location,getState:()=>({...state,readingView:captureReadingView()}),restore:async snapshot=>{
  if(!state.session)return;
  const epoch=++navigationEpoch;
  const changedProject=snapshot.project!==state.project;
  if(changedProject)clearContent();
- Object.assign(state,snapshot);state.restoreWindow=snapshot.readingView.loaded;state.pendingReadingView=snapshot.readingView;state.library=snapshot.readingView.library;state.eventId='';state.eventsRequest=(state.eventsRequest||0)+1;state.eventsReadKey='';state.attemptsReadKey='';state.pageAttempts=[];state.events=[];state.selected.clear();state.eventDetails=null;state.source=null;state.histogram=null;state.nextCursor='';
+ Object.assign(state,snapshot);state.restoreWindow=snapshot.readingView.loaded;state.pendingReadingView=snapshot.readingView;state.library=snapshot.readingView.library;state.eventId='';state.eventsRequest=(state.eventsRequest||0)+1;state.eventsReadKey='';state.attemptsReadKey='';state.pageAttempts=[];state.window=null;state.events=[];state.selected.clear();state.eventDetails=null;state.source=null;state.histogram=null;state.nextCursor='';
  if(changedProject)state.session=await api('/session');
  await refresh();
  if(epoch!==navigationEpoch)return;

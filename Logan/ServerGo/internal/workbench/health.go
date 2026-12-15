@@ -1,6 +1,9 @@
 package workbench
 
-import "net/http"
+import (
+	"net/http"
+	"time"
+)
 
 // HealthHTTP reports only process liveness and instance store readiness.
 func (s *Server) HealthHTTP(w http.ResponseWriter, r *http.Request) {
@@ -23,4 +26,37 @@ func (s *Server) HealthHTTP(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Write([]byte("ok\n"))
+}
+
+// ParseJobCounts exposes aggregate retained run states without project labels.
+func (s *Server) ParseJobCounts() (pending, running, failed int64) {
+	p := s.ParseQueueSnapshot()
+	return p.Pending, p.Running, p.Failed
+}
+
+type ParseQueueStats struct {
+	Pending, Running, Failed int64
+	Capacity                 int
+	OldestSeconds            float64
+}
+
+func (s *Server) ParseQueueSnapshot() ParseQueueStats {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	p := ParseQueueStats{Capacity: s.cfg.ParseQueueSize}
+	now := time.Now()
+	for _, run := range s.state.Objects["parseRuns"] {
+		switch run["status"] {
+		case "queued":
+			p.Pending++
+			if created, err := time.Parse(time.RFC3339Nano, str(run["createdAt"])); err == nil {
+				p.OldestSeconds = max(p.OldestSeconds, now.Sub(created).Seconds())
+			}
+		case "running":
+			p.Running++
+		case "failed":
+			p.Failed++
+		}
+	}
+	return p
 }

@@ -21,8 +21,10 @@ import (
 const Base = "/logan-web/api/workbench/v1"
 
 type Project struct {
-	MaxRawBytes   int64 `json:"maxRawBytes,omitempty"`
-	MaxEventBytes int64 `json:"maxEventBytes,omitempty"`
+	MaxQueuedParses int   `json:"maxQueuedParses,omitempty"`
+	RetentionDays   int   `json:"retentionDays,omitempty"`
+	MaxRawBytes     int64 `json:"maxRawBytes,omitempty"`
+	MaxEventBytes   int64 `json:"maxEventBytes,omitempty"`
 
 	ID           string `json:"id"`
 	Name         string `json:"name"`
@@ -112,6 +114,12 @@ func Open(cfg Config) (*Server, error) {
 		return nil, errors.New("negative storage limit")
 	}
 	for _, p := range cfg.Projects {
+		if p.MaxQueuedParses < 0 {
+			return nil, errors.New("invalid project maxQueuedParses")
+		}
+		if p.RetentionDays < 0 || p.RetentionDays > int((1<<63-1)/(24*time.Hour)) {
+			return nil, errors.New("invalid project retentionDays")
+		}
 		if min(p.MaxRawBytes, p.MaxEventBytes) < 0 {
 			return nil, errors.New("negative project storage limit")
 		}
@@ -205,6 +213,7 @@ func Open(cfg Config) (*Server, error) {
 	s.reapBlobs()
 	s.startParseQueue()
 	s.startReaper()
+	s.startEventCleanup()
 	s.startPushSweeper()
 	return s, nil
 }
@@ -384,7 +393,13 @@ func (s *Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		op := s.state.add("operations", project, Record{"actor": principal.Actor, "key": key, "operation": r.Method + " " + r.URL.Path, "status": "completed", "resourceId": record(value)["id"], "result": clone(value), "expiresAt": time.Now().Add(7 * 24 * time.Hour).UTC().Format(time.RFC3339Nano)})
 		operationID = str(op["id"])
 	}
-	response, _ := json.Marshal(Record{"data": q.redact(value), "meta": Record{"traceId": trace, "operationId": operationID}})
+	data := q.redact(value)
+	if !mutation {
+		// Redaction has detached the response from state. Slow readers must not block writers.
+		s.mu.Unlock()
+		defer s.mu.Lock()
+	}
+	response, _ := json.Marshal(Record{"data": data, "meta": Record{"traceId": trace, "operationId": operationID}})
 	if mutation {
 		s.epoch++
 		s.state.Idempotency[receiptKey] = Receipt{hash, status, response}

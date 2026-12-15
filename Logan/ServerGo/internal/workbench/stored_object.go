@@ -40,5 +40,8 @@ func (q *request) storedObject(kind, id string) (Record, *apiError) {
 	if r == nil || r["projectId"] != q.project {
 		return nil, fail(404, "NOT_FOUND", "Object not found in this project")
 	}
+	if kind == "events" && (recordExpired(r) || recordExpired(q.s.state.Objects["parseRuns"][str(r["runId"])])) {
+		return nil, fail(410, "SOURCE_EXPIRED", "Event expired")
+	}
 	return r, nil
 }

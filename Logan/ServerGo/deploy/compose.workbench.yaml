@@ -4,6 +4,7 @@ services:
     # Only Nginx publishes a host port.
     ports: !reset []
     environment:
+      TMPDIR: /var/lib/logan-tmp
       WORKBENCH_AUTH_FILE: /run/logan-secrets/workbench-auth.json
       WORKBENCH_DATA_DIR: /var/lib/workbench
     volumes:

@@ -1,12 +1,16 @@
 package sdk_test
 
 import (
+	"bytes"
 	"encoding/json"
+	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"logan/servergo/internal/workbench"
 	"logan/servergo/internal/workbench/connectors"
@@ -119,5 +123,84 @@ func TestNativeSDKWorkbenchHTTPChain(t *testing.T) {
 				}
 			}
 		}
+	}
+}
+
+// Reuse the exact public WebSDK XHR bytes (including encrypted logArray).
+func TestWebSDKWorkbenchHTTPChain(t *testing.T) {
+	dir := os.Getenv("LOGAN_SDK_FIXTURE_DIR")
+	if dir == "" {
+		t.Skip("generate isolated SDK fixtures first")
+	}
+	read := func(name string) []byte {
+		b, err := os.ReadFile(filepath.Join(dir, name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return b
+	}
+	var expected struct{ Marker string }
+	if err := json.Unmarshal(read("web-expected.json"), &expected); err != nil || expected.Marker == "" {
+		t.Fatal("missing marker")
+	}
+	decoder, err := connectors.NewProtocols(connectors.ProtocolConfig{WebPrivateKey: read("test-rsa-private.pem")})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := workbench.Open(workbench.Config{Dir: t.TempDir(), Projects: []workbench.Project{{ID: "p"}}, Tokens: []workbench.Token{{Token: "synthetic-reviewer", Actor: "reviewer", Projects: map[string]string{"p": "reviewer"}}}, SDKClients: []workbench.SDKClient{{ID: "web", Token: "synthetic-web-upload", AppID: "web", Environment: "test", ProjectID: "p", Platforms: []string{"web"}}}, Protocols: decoder})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer s.Close()
+	ts := httptest.NewServer(s)
+	defer ts.Close()
+	call := func(path string, upload bool) map[string]any {
+		method := "GET"
+		var body io.Reader
+		if upload {
+			method = "POST"
+			body = bytes.NewReader(read("web-upload.json"))
+		}
+		req, err := http.NewRequest(method, ts.URL+path, body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if upload {
+			req.Header.Set("X-Logan-Upload-Token", "synthetic-web-upload")
+			req.Header.Set("Content-Type", "application/json")
+		} else {
+			req.Header.Set("Authorization", "Bearer synthetic-reviewer")
+			req.Header.Set("X-Project-ID", "p")
+		}
+		res, err := ts.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer res.Body.Close()
+		var reply struct{ Data map[string]any }
+		if res.StatusCode != 200 || json.NewDecoder(res.Body).Decode(&reply) != nil {
+			t.Fatal(path, res.StatusCode)
+		}
+		return reply.Data
+	}
+	rid := call(workbench.SDKWebPath, true)["runId"].(string)
+	if call(workbench.SDKWebPath, true)["runId"] != rid {
+		t.Fatal("duplicate upload created a second run")
+	}
+	path := workbench.Base + "/parse-runs/" + rid
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		run := call(path, false)
+		if run["status"] == "succeeded" {
+			break
+		}
+		if run["status"] == "failed" || time.Now().After(deadline) {
+			t.Fatal(run["error"])
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	events := call(path+"/events", false)["events"].([]any)
+	if len(events) != 1 || events[0].(map[string]any)["content"] != expected.Marker {
+		t.Fatal("web SDK marker mismatch")
 	}
 }

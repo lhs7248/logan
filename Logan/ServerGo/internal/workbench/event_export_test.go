@@ -92,6 +92,10 @@ func TestMySQLExportCompare(t *testing.T) {
 }
 
 func exportDB(t *testing.T) func() *Server {
+	return exportDBWithLimit(t, 0)
+}
+
+func exportDBWithLimit(t *testing.T, limit int64) func() *Server {
 	t.Helper()
 	dsn := os.Getenv("LOGAN_TEST_WORKBENCH_MYSQL_DSN")
 	if dsn == "" {
@@ -114,6 +118,7 @@ func exportDB(t *testing.T) func() *Server {
 			t.Fatal(err)
 		}
 		cfg := queueConfig(t, dir)
+		cfg.MaxEventBytes = limit
 		cfg.Store = m
 		cfg.Tokens[0].Permissions = []string{"export"}
 		s, err := Open(cfg)

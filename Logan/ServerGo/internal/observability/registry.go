@@ -15,23 +15,26 @@ import (
 )
 
 type Registry struct {
-	oss           *prometheus.HistogramVec
-	jobStates     *prometheus.GaugeVec
-	registry      *prometheus.Registry
-	requests      *prometheus.CounterVec
-	duration      *prometheus.HistogramVec
-	inflight      prometheus.Gauge
-	maintenance   *prometheus.CounterVec
-	tasks         *prometheus.GaugeVec
-	jobs          *prometheus.HistogramVec
-	db            *prometheus.GaugeVec
-	dbWait        prometheus.Gauge
-	dbWaitSeconds prometheus.Gauge
+	queueAge, queueCapacity prometheus.Gauge
+	oss                     *prometheus.HistogramVec
+	jobStates               *prometheus.GaugeVec
+	registry                *prometheus.Registry
+	requests                *prometheus.CounterVec
+	duration                *prometheus.HistogramVec
+	inflight                prometheus.Gauge
+	maintenance             *prometheus.CounterVec
+	tasks                   *prometheus.GaugeVec
+	jobs                    *prometheus.HistogramVec
+	db                      *prometheus.GaugeVec
+	dbWait                  prometheus.Gauge
+	dbWaitSeconds           prometheus.Gauge
 }
 
 func New() *Registry {
 	r := &Registry{oss: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "logan_oss_operation_duration_seconds", Help: "OSS method latency; get ends when response headers and body handle are returned, excluding body reads."}, []string{"operation", "outcome"}), jobStates: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "logan_processing_jobs", Help: "Persistent processing jobs by kind and state; pending includes retry_wait."}, []string{"kind", "state"}), registry: prometheus.NewRegistry(), requests: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "logan_http_requests_total", Help: "Completed requests."}, []string{"method", "route", "status"}), duration: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "logan_http_duration_seconds", Help: "Request latency."}, []string{"method", "route"}), inflight: prometheus.NewGauge(prometheus.GaugeOpts{Name: "logan_http_inflight", Help: "In flight requests."}), maintenance: prometheus.NewCounterVec(prometheus.CounterOpts{Name: "logan_maintenance_operations_total", Help: "Maintenance operations."}, []string{"operation", "result"}), tasks: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "logan_maintenance_tasks", Help: "Task snapshot."}, []string{"state"}), jobs: prometheus.NewHistogramVec(prometheus.HistogramOpts{Name: "logan_jobs_duration_seconds", Help: "Job execution duration."}, []string{"kind", "outcome"}), db: prometheus.NewGaugeVec(prometheus.GaugeOpts{Name: "logan_db_connections", Help: "Database pool connections."}, []string{"state"}), dbWait: prometheus.NewGauge(prometheus.GaugeOpts{Name: "logan_db_wait_total", Help: "Database cumulative waits."}), dbWaitSeconds: prometheus.NewGauge(prometheus.GaugeOpts{Name: "logan_db_wait_seconds_total", Help: "Database cumulative wait duration."})}
-	r.registry.MustRegister(collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), r.oss, r.jobStates, r.requests, r.duration, r.inflight, r.maintenance, r.tasks, r.jobs, r.db, r.dbWait, r.dbWaitSeconds)
+	r.queueAge = prometheus.NewGauge(prometheus.GaugeOpts{Name: "logan_workbench_parse_oldest_queued_seconds", Help: "Age since creation of the oldest queued parse, including retry waits."})
+	r.queueCapacity = prometheus.NewGauge(prometheus.GaugeOpts{Name: "logan_workbench_parse_queue_capacity", Help: "Configured maximum queued parses, excluding running jobs."})
+	r.registry.MustRegister(r.queueAge, r.queueCapacity, collectors.NewGoCollector(), collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}), r.oss, r.jobStates, r.requests, r.duration, r.inflight, r.maintenance, r.tasks, r.jobs, r.db, r.dbWait, r.dbWaitSeconds)
 	return r
 }
 func (r *Registry) HTTPHandler() http.Handler {
@@ -97,8 +100,13 @@ func (r *Registry) HTTPMiddleware() app.HandlerFunc {
 
 // SetJobStates updates a persistent backlog snapshot, including zero values.
 func (r *Registry) SetJobStates(kind string, pending, running, failed int64) {
-	kind = bounded(kind, "native", "web")
+	kind = bounded(kind, "native", "web", "workbench_parse")
 	for state, n := range map[string]int64{"pending": pending, "running": running, "failed": failed} {
 		r.jobStates.WithLabelValues(kind, state).Set(float64(n))
 	}
+}
+
+func (r *Registry) SetParseQueue(capacity int, oldestSeconds float64) {
+	r.queueCapacity.Set(float64(capacity))
+	r.queueAge.Set(oldestSeconds)
 }

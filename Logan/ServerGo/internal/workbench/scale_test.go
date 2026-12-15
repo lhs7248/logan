@@ -13,6 +13,7 @@ import (
 	"os"
 	"runtime"
 	"slices"
+	"sync"
 	"testing"
 	"time"
 )
@@ -140,11 +141,15 @@ func TestScale100K(t *testing.T) {
 	left := parse("first", false)
 	base := "/parse-runs/" + left
 	page := base + "/events"
+	var deepCursor string
 	func() {
 		defer scaleMeasure(t, "pagination")()
 		cursor := ""
 		times := []time.Duration{}
 		for offset := 0; offset < rows; offset += 1000 {
+			if offset == rows-1000 {
+				deepCursor = cursor
+			}
 			begin := time.Now()
 			p := call(page+"?limit=1000&cursor="+url.QueryEscape(cursor), "", nil)
 			times = append(times, time.Since(begin))
@@ -164,6 +169,74 @@ func TestScale100K(t *testing.T) {
 		}
 		t.Logf("page first=%v last=%v p95=%v", times[0], times[len(times)-1], scaleP95(times))
 	}()
+	if os.Getenv("LOGAN_SCALE_READERS") == "1" {
+		path := page + "?limit=200&cursor=" + url.QueryEscape(deepCursor)
+		var until time.Time
+		if raw := os.Getenv("LOGAN_READER_SOAK"); raw != "" {
+			d, err := time.ParseDuration(raw)
+			if err != nil || d <= 0 {
+				t.Fatal("invalid LOGAN_READER_SOAK")
+			}
+			until = time.Now().Add(d)
+		}
+		for round := 1; ; round++ {
+			for _, workers := range []int{1, 4, 8} {
+				t.Run(fmt.Sprintf("deep-read-%d", workers), func(t *testing.T) {
+					const requests = 96
+					samples := make([]time.Duration, requests)
+					start := make(chan struct{})
+					var wg sync.WaitGroup
+					for w := range workers {
+						wg.Go(func() {
+							<-start
+							for j := w; j < requests; j += workers {
+								begin := time.Now()
+								res, err := send(path, "", "", nil)
+								if err != nil {
+									t.Error(err)
+									return
+								}
+								var out Record
+								err = json.NewDecoder(res.Body).Decode(&out)
+								res.Body.Close()
+								samples[j] = time.Since(begin)
+								data := record(out["data"])
+								events := sliceOf(data["events"])
+								if err != nil || res.StatusCode != 200 || num(data["total"]) != rows || len(events) != 200 || str(data["nextCursor"]) == "" {
+									t.Errorf("request %d: HTTP %d, decode %v, events %d", j, res.StatusCode, err, len(events))
+									return
+								}
+								for i, event := range events {
+									if num(record(event)["line"]) != rows-1000+i+1 {
+										t.Errorf("request %d: wrong order at %d", j, i)
+										return
+									}
+								}
+							}
+						})
+					}
+					begin := time.Now()
+					close(start)
+					wg.Wait()
+					elapsed := time.Since(begin)
+					if t.Failed() {
+						return
+					}
+					slices.Sort(samples)
+					t.Logf("workers=%d requests=%d req/s=%.2f p50=%v p95=%v max=%v", workers, requests, requests/elapsed.Seconds(), samples[requests/2-1], scaleP95(samples), samples[requests-1])
+				})
+			}
+			if t.Failed() {
+				t.FailNow()
+			}
+			if time.Now().After(until) {
+				break
+			}
+			var m runtime.MemStats
+			runtime.ReadMemStats(&m)
+			t.Logf("round=%d heap=%d goroutines=%d", round, m.HeapAlloc, runtime.NumGoroutine())
+		}
+	}
 	begin := time.Now()
 	filtered := call(page+"?limit=100&level=ERROR&query=row-0", "", nil)
 	if num(filtered["total"]) != 9999 || len(sliceOf(filtered["events"])) != 100 {
@@ -335,5 +408,138 @@ func scaleMeasure(t *testing.T, stage string) func() {
 	return func() {
 		close(stop)
 		t.Logf("%s elapsed=%v sampled heap delta=%.2f MiB", stage, time.Since(start), float64(<-done-base)/(1<<20))
+	}
+}
+
+// TestScaleMillion builds ten independent runs, then reads all of them
+// through the authenticated handler after reopening the namespace.
+func TestScaleMillion(t *testing.T) {
+	if os.Getenv("LOGAN_SCALE_MILLION") != "1" {
+		t.Skip("requires disposable MySQL and explicit opt-in")
+	}
+	open := exportDBWithLimit(t, 640<<20)
+	s := open()
+	defer func() { s.Close() }()
+
+	aid := upload(t, s, "p", "million.txt", string(bytes.Repeat([]byte("sample line\n"), 100000)))
+	runs := make([]string, 10)
+	start := time.Now()
+	for i := range runs {
+		rid := enqueueTest(t, s, aid, fmt.Sprintf("million-%d", i))
+		runs[i] = rid
+		deadline := time.Now().Add(90 * time.Second)
+		for {
+			code, out := req(t, s, "GET", "/parse-runs/"+rid, "p", "", "", nil)
+			r := data(t, out)
+			if code != 200 || time.Now().After(deadline) {
+				t.Fatal(code, r)
+			}
+			if r["status"] == "succeeded" && num(r["eventCount"]) == 100000 {
+				break
+			}
+			if r["status"] != "running" && r["status"] != "queued" {
+				t.Fatal(r)
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+	}
+	t.Logf("publish=%v", time.Since(start))
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	start = time.Now()
+	s = open()
+	s.mu.Lock()
+
+	count, size := s.state.cold.eventCount, s.state.cold.eventBytes
+	s.mu.Unlock()
+	if count != 1000000 {
+		t.Fatal(count)
+	}
+	t.Logf("restart=%v rows=%d eventMiB=%.2f", time.Since(start), count, float64(size)/(1<<20))
+	var extra, issue string
+	if os.Getenv("LOGAN_SCALE_MIXED") == "1" {
+		extra = enqueueTest(t, s, aid, "mixed-extra")
+		waitParseStatus(t, s, extra, "running")
+	}
+	times := make(chan time.Duration, 200)
+	t.Run("concurrent", func(t *testing.T) {
+		if extra != "" {
+			t.Run("save", func(t *testing.T) {
+				t.Parallel()
+				code, out := req(t, s, "POST", "/issues", "p", "mixed-save", "", Record{"title": "million mixed"})
+				issue = str(data(t, out)["id"])
+				if code != 201 || issue == "" {
+					t.Fatal(code, issue)
+				}
+			})
+			t.Run("search", func(t *testing.T) {
+				t.Parallel()
+				code, out := req(t, s, "GET", "/parse-runs/"+runs[0]+"/events?limit=50&query=sample", "p", "", "", nil)
+				d := data(t, out)
+				if code != 200 || num(d["total"]) != 100000 || len(sliceOf(d["events"])) != 50 {
+					t.Fatal(code, d["total"])
+				}
+			})
+		}
+		for i, rid := range runs {
+			t.Run(fmt.Sprint(i), func(t *testing.T) {
+				t.Parallel()
+				cursor := ""
+				for page := 0; page < 20; page++ {
+					begin := time.Now()
+					code, out := req(t, s, "GET", "/parse-runs/"+rid+"/events?limit=100&cursor="+url.QueryEscape(cursor), "p", "", "", nil)
+					times <- time.Since(begin)
+					d := data(t, out)
+					rows := sliceOf(d["events"])
+					if code != 200 || len(rows) != 100 || num(d["total"]) != 100000 {
+						t.Fatal(code, len(rows), d["total"])
+					}
+					for j, raw := range rows {
+						ev := record(raw)
+						if ev["runId"] != rid || num(ev["line"]) != page*100+j+1 {
+							t.Fatal("page mismatch")
+						}
+					}
+					cursor = str(d["nextCursor"])
+				}
+			})
+		}
+	})
+	close(times)
+	var samples []time.Duration
+	for d := range times {
+		samples = append(samples, d)
+	}
+	if len(samples) != 200 {
+		t.Fatal(len(samples))
+	}
+	t.Logf("pages=%d p95=%v", len(samples), scaleP95(samples))
+	if extra != "" {
+		deadline := time.Now().Add(90 * time.Second)
+		for {
+			code, out := req(t, s, "GET", "/parse-runs/"+extra, "p", "", "", nil)
+			r := data(t, out)
+			if code == 200 && r["status"] == "succeeded" && num(r["eventCount"]) == 100000 {
+				break
+			}
+			if time.Now().After(deadline) || r["status"] != "running" && r["status"] != "queued" {
+				t.Fatal(code, r["status"])
+			}
+			time.Sleep(100 * time.Millisecond)
+		}
+		if err := s.Close(); err != nil {
+			t.Fatal(err)
+		}
+		s = open()
+		s.mu.Lock()
+		count = s.state.cold.eventCount
+		saved := s.state.Objects["issues"][issue]
+		valid := saved != nil && saved["title"] == "million mixed"
+		s.mu.Unlock()
+		if count != 1100000 || !valid {
+			t.Fatal(count, valid)
+		}
+		t.Logf("mixed restart rows=%d issue=%v", count, valid)
 	}
 }

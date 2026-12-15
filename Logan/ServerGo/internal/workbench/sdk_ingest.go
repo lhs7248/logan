@@ -133,7 +133,11 @@ func (s *Server) ingestSDK(w http.ResponseWriter, r *http.Request, trace string,
 		return
 	}
 	body, err := readUpload(r.Body, s.cfg.MaxSDKBytes)
-	if err != nil || body.size > s.cfg.MaxSDKBytes {
+	if err != nil && !errors.Is(err, errUploadLimit) {
+		reject(uploadFailure(err))
+		return
+	}
+	if err != nil {
 		reject(fail(413, "BODY_TOO_LARGE", "SDK body exceeds configured limit"))
 		return
 	}
@@ -236,7 +240,7 @@ func (s *Server) ingestSDK(w http.ResponseWriter, r *http.Request, trace string,
 	if platform == "ios" {
 		build = bundle
 	}
-	a := s.state.add("assets", client.ProjectID, Record{"name": date + suffix, "origin": "sdk", "declaredFormat": format, "identitySource": "sdk_reported", "originalEncrypted": true, "sdkReceiptId": receipt["id"], "sdkClientId": client.ID, "provenance": Record{"receiptId": receipt["id"], "clientId": client.ID, "scopeSource": "configured_credential", "deviceSource": "sdk_reported", "buildSource": "sdk_reported", "platformSource": "sdk_reported"}, "platform": platform, "device": device, "fileDate": date, "app": client.AppID, "environment": client.Environment, "version": version, "build": build, "rawHash": body.hash, "size": int(body.size), "expiresAt": time.Now().Add(s.cfg.Retention).UTC().Format(time.RFC3339Nano), "revision": 1, "issueId": ""})
+	a := s.state.add("assets", client.ProjectID, Record{"name": date + suffix, "origin": "sdk", "declaredFormat": format, "identitySource": "sdk_reported", "originalEncrypted": true, "sdkReceiptId": receipt["id"], "sdkClientId": client.ID, "provenance": Record{"receiptId": receipt["id"], "clientId": client.ID, "scopeSource": "configured_credential", "deviceSource": "sdk_reported", "buildSource": "sdk_reported", "platformSource": "sdk_reported"}, "platform": platform, "device": device, "fileDate": date, "app": client.AppID, "environment": client.Environment, "version": version, "build": build, "rawHash": body.hash, "size": int(body.size), "expiresAt": time.Now().Add(s.logRetention(client.ProjectID)).UTC().Format(time.RFC3339Nano), "revision": 1, "issueId": ""})
 	s.linkBlob(a, files[0])
 	q := request{s: s, project: client.ProjectID}
 	run, _, e := q.startParse(a, Record{"format": format, "mode": "strict"})

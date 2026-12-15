@@ -106,6 +106,13 @@ func (s *Server) parseWorker() {
 func (s *Server) nextParse(at time.Time) (Record, time.Time) {
 	var first Record
 	var created, next time.Time
+	// Prefer a project without an active worker. Borrow idle capacity when uncontended.
+	active := map[string]bool{}
+	for _, r := range s.state.Objects["parseRuns"] {
+		if r["status"] == "running" {
+			active[str(r["projectId"])] = true
+		}
+	}
 	for _, r := range s.state.Objects["parseRuns"] {
 		if r["status"] != "queued" {
 			continue
@@ -118,7 +125,9 @@ func (s *Server) nextParse(at time.Time) (Record, time.Time) {
 			continue
 		}
 		t, _ := time.Parse(time.RFC3339Nano, str(r["createdAt"]))
-		if first == nil || t.Before(created) || t.Equal(created) && str(r["id"]) < str(first["id"]) {
+		busy, chosenBusy := active[str(r["projectId"])], active[str(first["projectId"])]
+		earlier := t.Before(created) || t.Equal(created) && str(r["id"]) < str(first["id"])
+		if first == nil || (!busy && chosenBusy) || (busy == chosenBusy && earlier) {
 			first = r
 			created = t
 		}

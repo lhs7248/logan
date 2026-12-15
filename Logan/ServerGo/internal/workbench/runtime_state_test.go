@@ -51,7 +51,7 @@ func TestRuntimeStateMySQL(t *testing.T) {
 	checkUsage := func() {
 		t.Helper()
 		var stored int64
-		if err := pool.QueryRow("SELECT SUM(OCTET_LENGTH(object_key)+OCTET_LENGTH(payload)+4) FROM wb_event WHERE namespace=?", namespace).Scan(&stored); err != nil {
+		if err := pool.QueryRow("SELECT COALESCE(SUM(OCTET_LENGTH(object_key)+OCTET_LENGTH(payload)+4),0) FROM wb_event WHERE namespace=?", namespace).Scan(&stored); err != nil {
 			t.Fatal(err)
 		}
 		code, out := req(t, s, "GET", "/storage-usage", "p", "", "", nil)
@@ -140,6 +140,9 @@ func TestRuntimeStateMySQL(t *testing.T) {
 	s.mu.Unlock()
 	if !ok {
 		t.Fatal("expiry failed", s.unhealthy)
+	}
+	if _, err := s.cleanupEvents(); err != nil {
+		t.Fatal(err)
 	}
 	checkUsage()
 	s.Close()

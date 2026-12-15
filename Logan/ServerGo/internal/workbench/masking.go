@@ -10,14 +10,25 @@ var namedSecret = regexp.MustCompile(`(?i)(["']?(?:password|passwd|authorization
 var emailSecret = regexp.MustCompile(`[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}`)
 var phoneSecret = regexp.MustCompile(`\b1[3-9][0-9]{9}\b`)
 
+var fieldSeparators = strings.NewReplacer("_", "", "-", "")
+
 func maskText(s string) string {
-	s = bearerSecret.ReplaceAllString(s, "Bearer [REDACTED]")
-	s = namedSecret.ReplaceAllString(s, "${1}[REDACTED]")
-	s = emailSecret.ReplaceAllString(s, "[REDACTED_EMAIL]")
+	if strings.ContainsAny(s, " \t\n\r\f") {
+		s = bearerSecret.ReplaceAllString(s, "Bearer [REDACTED]")
+	}
+	if strings.ContainsAny(s, ":=") {
+		s = namedSecret.ReplaceAllString(s, "${1}[REDACTED]")
+	}
+	if strings.Contains(s, "@") {
+		s = emailSecret.ReplaceAllString(s, "[REDACTED_EMAIL]")
+	}
+	if !strings.Contains(s, "1") {
+		return s
+	}
 	return phoneSecret.ReplaceAllString(s, "[REDACTED_PHONE]")
 }
 func sensitiveField(key string) bool {
-	normalized := strings.ToLower(strings.NewReplacer("_", "", "-", "").Replace(key))
+	normalized := strings.ToLower(fieldSeparators.Replace(key))
 	return contains([]string{"password", "passwd", "authorization", "token", "accesstoken", "refreshtoken", "apikey", "xapikey", "xloganuploadtoken", "secret", "cookie", "setcookie", "email", "phone", "mobile"}, normalized)
 }
 func maskValue(v any) any {

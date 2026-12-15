@@ -261,3 +261,52 @@ func TestTransferCorruption(t *testing.T) {
 		}
 	}
 }
+
+func TestTemporaryUploadFailure(t *testing.T) {
+	t.Setenv("TMPDIR", t.TempDir()+"/missing")
+	_, err := readUpload(strings.NewReader("small"), 100)
+	if err == nil || uploadFailure(err).status != 503 {
+		t.Fatal(err)
+	}
+}
+
+func TestSlowJSONReadReleasesLock(t *testing.T) {
+	s := openTest(t, t.TempDir())
+	defer s.Close()
+	r := httptest.NewRequest("GET", Base+"/workspace", nil)
+	r.Header.Set("Authorization", "Bearer secret")
+	r.Header.Set("X-Project-ID", "p")
+	w := &slowSink{httptest.NewRecorder(), make(chan struct{}), make(chan struct{}), 0}
+	done := make(chan struct{})
+	go func() { defer close(done); s.ServeHTTP(w, r) }()
+	defer func() {
+		close(w.release)
+		<-done
+		if w.Code != 200 {
+			t.Error(w.Code)
+		}
+	}()
+	select {
+	case <-w.first:
+	case <-time.After(3 * time.Second):
+		t.Fatal("no response")
+	}
+	ready := make(chan struct{})
+	go func() { s.mu.Lock(); s.mu.Unlock(); close(ready) }()
+	select {
+	case <-ready:
+	case <-time.After(time.Second):
+		t.Fatal("response held state lock")
+	}
+}
+func TestMaskFastPaths(t *testing.T) {
+	for _, s := range []string{"plain", "Bearer\txyz", "Bearer\fabc", "Password:abcd", "token=abcdef", "a@example.org", "13812345678", "Bearer xyz token=xyz 13812345678 a@example.org"} {
+		want := bearerSecret.ReplaceAllString(s, "Bearer [REDACTED]")
+		want = namedSecret.ReplaceAllString(want, "${1}[REDACTED]")
+		want = emailSecret.ReplaceAllString(want, "[REDACTED_EMAIL]")
+		want = phoneSecret.ReplaceAllString(want, "[REDACTED_PHONE]")
+		if maskText(s) != want {
+			t.Errorf("masking mismatch %q", s)
+		}
+	}
+}

@@ -126,7 +126,7 @@ flowchart TB
     Case --> API
 ```
 
-[工作台入口](../Logan/ServerGo/internal/workbenchui/static/app.js) 和 [请求封装](../Logan/ServerGo/internal/workbenchui/static/api.mjs) 是改造起点。翻页只追加事件，筛选变化后刷新统计。选中项保存 ID，恢复时按锚点取窗口。切换项目、退出或权限失效时取消在途读取并清空相关缓存。页面入口与交互遵循[产品定稿](product/2026-10-21-logan-workbench/product-design.md)。
+[工作台入口](../Logan/ServerGo/internal/workbenchui/static/app.js) 通过[请求封装](../Logan/ServerGo/internal/workbenchui/static/api.mjs)读取事件。[虚拟列表](../Logan/ServerGo/internal/workbenchui/static/virtual-events.mjs)按可视区域和实测行高渲染，正文保留最近三页和回读的至多三页。相同条件追加页复用时间分布，筛选变化后刷新统计。选中项保存 ID，返回时用内存中的分页游标和行高恢复位置。切换项目、退出或权限失效时取消在途分页读取并清空相关缓存。页面入口与交互遵循[产品定稿](product/2026-10-21-logan-workbench/product-design.md)。
 
 ## 6. 部署拓扑
 
@@ -156,3 +156,7 @@ Nginx 提供 `/workbench/`，代理 `/logan-web/api/workbench/v1/` 和 SDK 路�
 | E | 可变行高虚拟列表、有界正文缓存和定位恢复 | 连读 50 页后检查 DOM 和堆占用，核对跨页选中、焦点、证据与返回位置 |
 
 先记录样本规模、并发、P95、扫描行数和浏览器堆占用，再确定容量门槛。上表是验收要求。每批分别记录功能结果、真实依赖测试和未覆盖项，涉及页面另做设计对照。迁移先在隔离库演练。切换后若已产生新写入，先停写并反向校验新增数据，再恢复切换前的存储格式。生产迁移与发布按[兼容规则](../.harness/rules/compatibility.md)独立授权。
+
+### P0 验收记录
+
+2026-12-14 的[工作台验收记录](../Logan/ServerGo/docs/p0-acceptance.md)包含 A–E 对应的浏览器、真实 SDK 代码、MySQL 租约与跨项目测试，以及部署和回退条件。生产发布独立授权。

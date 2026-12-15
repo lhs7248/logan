@@ -22,6 +22,7 @@ type MySQLStore struct {
 	reader              *sql.DB
 	countMu             sync.Mutex
 	counts              map[string]int
+	counting            map[string]chan struct{}
 	seen                fingerprints
 	lease               *sql.Conn
 	namespace, lockName string
@@ -129,7 +130,7 @@ func (m *MySQLStore) loadIndexed(rebuild, runtime bool) (*State, error) {
 	return state, nil
 }
 
-func manifestFor(s *State) []byte {
+func manifestCounts(s *State) map[string]int {
 	counts := map[string]int{receipts: len(s.Idempotency)}
 	for kind, bucket := range s.Objects {
 		counts[kind] = len(bucket)
@@ -141,6 +142,9 @@ func manifestFor(s *State) []byte {
 		}
 		counts["raw"] += len(s.cold.raw)
 	}
+	return counts
+}
+func encodeManifest(counts map[string]int) []byte {
 	data, _ := json.Marshal(counts)
 	return append([]byte(recordFormat), data...)
 }
@@ -185,14 +189,14 @@ func (m *MySQLStore) save(state *State, verify bool) error {
 			cold.byProject[p.project] += p.size
 			staged.pending = nil
 		}
-		cold.scrubbed = maps.Clone(cold.scrubbed)
+
 		staged.cold = &cold
 		state = &staged
 		if err = m.prepareCold(ctx, tx, state); err != nil {
 			return err
 		}
 	}
-	payload := manifestFor(state)
+	payload := encodeManifest(manifestCounts(state))
 	next := m.revision + 1
 	if m.revision == 0 {
 		_, err = tx.ExecContext(ctx, "INSERT INTO workbench_state (namespace, revision, payload) VALUES (?, ?, ?)", m.namespace, next, payload)
