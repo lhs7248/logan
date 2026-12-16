@@ -1,0 +1,4 @@
+{
+  "go": "registry.cn-hangzhou.aliyuncs.com/CHANGE_ME/logan-go@sha256:CHANGE_ME",
+  "ui": "registry.cn-hangzhou.aliyuncs.com/CHANGE_ME/logan-ui@sha256:CHANGE_ME"
+}

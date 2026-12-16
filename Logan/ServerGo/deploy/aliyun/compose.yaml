@@ -1,0 +1,18 @@
+# Applied last. Both artifacts must be pulled by digest before changing containers.
+services:
+  logan-go:
+    build: !reset null
+    restart: unless-stopped
+    healthcheck:
+      test: [CMD, wget, -q, -T, "2", -O, /dev/null, "http://127.0.0.1:8080/workbench-healthz"]
+      interval: 5s
+    labels:
+      io.logan.rc.owner: ${LOGAN_RC_OWNER:?missing owner}
+  nginx:
+    build: !reset null
+    restart: unless-stopped
+    labels:
+      io.logan.rc.owner: ${LOGAN_RC_OWNER:?missing owner}
+    depends_on:
+      logan-go:
+        condition: service_healthy

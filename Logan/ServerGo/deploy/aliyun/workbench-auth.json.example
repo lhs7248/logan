@@ -1,0 +1,5 @@
+{
+  "projects": [{"id": "rc", "name": "Logan RC"}],
+  "tokens": [{"actor": "rc-reviewer", "token": "CHANGE_ME", "projects": {"rc": "reviewer"}, "permissions": ["raw", "export"]}],
+  "sdkClients": []
+}

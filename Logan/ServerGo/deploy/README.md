@@ -1,5 +1,7 @@
 # Go 独立部署候选
 
+阿里云 ECS 联调可使用[单机发布工具](aliyun/README.md)检查环境、部署、更新和回滚工作台。
+
 ## 统一工作台部署（Nginx + Go）
 
 统一部署使用两个应用容器。Nginx 镜像直接包含 `internal/workbenchui/static/` 中的静态页面，浏览器通过同源 HTTP API 访问统一 Go 后端。独立的 `cmd/workbench-ui` 仍用于本地开发。
